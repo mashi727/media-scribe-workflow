@@ -12,7 +12,8 @@ CLI フラグで与える（章ファイルには持たせない）。旧 .vce.j
 
 Options:
     -o, --output PATH     出力ファイルパス（デフォルト: プロジェクト設定に従う）
-    -e, --encoder ID      エンコーダ (libx264, h264_videotoolbox, hevc_videotoolbox)
+    -e, --encoder ID      エンコーダ (libx264, h264_videotoolbox, hevc_videotoolbox,
+                          h264_nvenc, hevc_nvenc)  ※*_nvenc は NVIDIA GPU 機用
     -q, --quality INDEX   品質インデックス (0=最高, 1=高, 2=中, 3=低)
     --cover-image PATH    カバー画像（音声のみのソース用）
     --overlay-title       チャプター名を映像に焼き込む
@@ -645,6 +646,16 @@ def get_encoder_args(encoder_id: str, bitrate_kbps: int, crf: int) -> List[str]:
         return ['-c:v', 'h264_videotoolbox', '-b:v', f'{bitrate_kbps}k']
     elif encoder_id == "hevc_videotoolbox":
         return ['-c:v', 'hevc_videotoolbox', '-b:v', f'{bitrate_kbps}k', '-tag:v', 'hvc1']
+    elif encoder_id == "h264_nvenc":
+        # NVIDIA NVENC（Linux/WSL の GPU 機で使う。-cq に crf を流用し品質基準＋上限bitrate）
+        return ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr',
+                '-cq', str(crf), '-b:v', f'{bitrate_kbps}k',
+                '-maxrate', f'{bitrate_kbps * 2}k', '-bufsize', f'{bitrate_kbps * 2}k']
+    elif encoder_id == "hevc_nvenc":
+        return ['-c:v', 'hevc_nvenc', '-preset', 'p5', '-rc', 'vbr',
+                '-cq', str(crf), '-b:v', f'{bitrate_kbps}k',
+                '-maxrate', f'{bitrate_kbps * 2}k', '-bufsize', f'{bitrate_kbps * 2}k',
+                '-tag:v', 'hvc1']
     else:
         return ['-c:v', 'libx264', '-crf', str(crf), '-preset', 'medium']
 
@@ -1588,8 +1599,10 @@ Examples:
     parser.add_argument('project', type=Path,
                         help='chaptr の章立て .txt（推奨・# source: 付き）または旧 .vce.json')
     parser.add_argument('-o', '--output', type=Path, help='出力ファイルパス')
-    parser.add_argument('-e', '--encoder', choices=['libx264', 'h264_videotoolbox', 'hevc_videotoolbox'],
-                        help='エンコーダ')
+    parser.add_argument('-e', '--encoder',
+                        choices=['libx264', 'h264_videotoolbox', 'hevc_videotoolbox',
+                                 'h264_nvenc', 'hevc_nvenc'],
+                        help='エンコーダ（*_videotoolbox=macOS GPU, *_nvenc=NVIDIA GPU）')
     parser.add_argument('-q', '--quality', type=int, choices=[0, 1, 2, 3], default=None,
                         help='品質 (0=最高, 1=高, 2=中, 3=低)')
     parser.add_argument('-b', '--bitrate', type=int, help='ビットレート (kbps)')
