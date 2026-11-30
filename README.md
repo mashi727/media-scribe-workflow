@@ -190,6 +190,74 @@ rehearsal-sync take.yaml             # 実行
 rehearsal-finalize-audio --stereo --drift
 ```
 
+### リモート GPU 機（WSL2）でパイプライン全体を回す
+
+録画と GPU が同じリモート機（例: Windows 上の WSL2 Ubuntu、`/mnt/e` に素材・NVIDIA GPU）に
+ある場合は、**素材を手元へ移さずリモートで処理**する。FHD マスターだけで数十 GB になるため、
+データ重力に従い、手元へは**章立て用の軽い 480p プロキシと最終成果物だけ**を取り寄せる。
+
+**1 回だけの準備**（リモート機を `zeus` として SSH 設定済みとする）
+
+```bash
+# bin/ 一式をリモートへ（git でなく rsync＝認証不要・作業ツリーそのまま。
+#   helper は SCRIPT_DIR 相対で解決されるので bin/ ツリーごと置けば PATH 設定不要）
+rsync -rltp --exclude='__pycache__' --exclude='.DS_Store' bin examples zeus:media-scribe-workflow/
+
+# Python 環境は numpy / PyYAML（同期）と faster-whisper + CUDA（転写）が要る。
+#   venv の ctranslate2 が GPU を掴めるか確認（>=1 なら OK）:
+ssh zeus '~/.venv/bin/python -c "import ctranslate2 as c; print(c.get_cuda_device_count())"'
+
+# Deepgram を使うなら鍵は key-file で置く（非対話 SSH では env が載らないため）
+printf '%s' "$DEEPGRAM_API_KEY" | ssh zeus 'umask 077; mkdir -p ~/.config/deepgram && cat > ~/.config/deepgram/api-key'
+```
+
+**長時間ジョブの回し方（重要）** — ジョブは **`setsid` で端末から切り離して**走らせ、tmux は
+*監視専用*（`tail -f`）に使う。**tmux ペインの前面でジョブを走らせない**（attach して誤って
+Ctrl-C するとジョブに直撃して死ぬ）。setsid なら SSH 切断・手元のログオフ・誤 Ctrl-C すべてに耐える。
+
+```bash
+ssh zeus 'cd <work> && setsid bash run.sh >/dev/null 2>&1 < /dev/null &'   # 本体
+ssh zeus 'tmux new -d -s mon "tail -f <work>/sync.log"'                    # 監視（tmux attach -t mon）
+```
+
+**パイプライン**（リモート機の venv を activate した上で）
+
+```bash
+cd /mnt/e/<収録フォルダ>/rec          # Camera01/ L/ R/ を含む
+
+# 1) 同期: FHD 同期マスター（-c:v copy・無劣化・ほぼ I/O）。重い工程はここだけ
+rehearsal-sync <take_dir> --init      # take.yaml 生成（要確認: sync.method:tc / 先頭テスト録りの除外 等）
+rehearsal-sync take.yaml              # → <name>.mp4（FHD マスター, リモートに据え置き）
+#    中断したら: 不完全な中間物を消してから rehearsal-sync take.yaml --reuse-work
+#    （mtime で「入力より新しい既存出力」を再利用し、済んだ工程を飛ばして再開）
+
+# 2) 章立て用の 480p プロキシを GPU で作って手元へ（~2GB/3.5h）
+ffmpeg -i <name>.mp4 -vf scale=-2:480 -c:v h264_nvenc -b:v 1.2M -c:a copy <name>_proxy.mp4
+rsync -P zeus:/mnt/e/<収録フォルダ>/rec/<name>_proxy.mp4 ./
+
+# 3) 手元（Mac）の Chaptr でプロキシを開いて章立て → <name>.txt（FHD と同一時間軸）
+
+# 4) 章立て .txt をリモートへ戻し、FHD マスターへ GPU エンコード
+rsync <name>.txt zeus:/mnt/e/<収録フォルダ>/rec/
+vce-encode <name>.txt -e hevc_nvenc -q 0 --overlay-title --youtube-chapters
+#    → <name>_encoded.mp4（最終）＋ <name>_youtube.txt（説明欄用の章目次）
+
+# 5) 転写（章立てと並行で回してよい。GPU）。SRT は「カット前のマスター時間軸」で作る
+ffmpeg -i <name>.mp4 -af "pan=mono|c0=c0" conductor.wav     # 指揮者マイク(L=TX1)を抜く
+transcribe-srt conductor.wav --engines wl,kotoba,dg \
+    --terms examples/terms-orchestral.txt --dg-key-file ~/.config/deepgram/api-key
+#    wl = full whisper を *ローカル実行*（＝この機の GPU）。wp/wz は Mac から駆動する時の名前。
+#    vce-encode --srt に渡すと SRT をカット後の時刻へ付け替えて焼ける/添付できる
+```
+
+**WSL2 の注意**
+
+- **手元（Mac）はログオフ可**。SSH を切っても setsid/tmux のジョブは継続する。
+- ただし **リモートの Windows 本体はサインイン維持・スリープ無効**にする。`wsl --shutdown`・
+  Windows サインアウト・再起動は WSL ごと落ち、`/mnt/e` がアンマウントされてジョブが死ぬ。
+- 走っているジョブがある間は WSL が起き続けるので `/mnt/e` のマウントも保たれる。
+- GPU エンコードは `-e hevc_nvenc`（または `h264_nvenc`）。`*_videotoolbox` は macOS 専用。
+
 ### 基本ワークフロー
 
 ```bash
