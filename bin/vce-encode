@@ -898,8 +898,12 @@ class ProjectEncoder:
 
         encoder_args = get_encoder_args(encoder_id, bitrate_kbps, crf)
 
-        cmd = [
-            ffmpeg, '-y', '-hide_banner', '-loglevel', 'warning',
+        cmd = [ffmpeg, '-y', '-hide_banner', '-loglevel', 'warning']
+        if 'nvenc' in (encoder_id or ''):
+            # NVIDIA GPU: デコードも GPU(NVDEC)で行い、CPU ソフトデコードの律速を外す。
+            # drawtext 等の CPU フィルタは auto-download された CPU フレームで動くので併用可。
+            cmd += ['-hwaccel', 'cuda']
+        cmd += [
             '-i', str(source.path),
             '-filter_complex', filter_complex,
             '-map', '[v]', '-map', '[a]',
