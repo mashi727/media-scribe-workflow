@@ -405,7 +405,24 @@ def main() -> int:
             "  pip install -U stable-ts faster-whisper\n"
             "（CTranslate2 バックエンドなので推論は torch 不要・CPUで実用）")
 
-    log(f"  loading model（初回は HuggingFace から DL, ~1.5GB）...")
+    # モデルが既にローカル/HF キャッシュにあるかで文言を出し分ける（毎回「DL」表示をやめる）
+    _cached = False
+    try:
+        if os.path.isdir(args.model):
+            _cached = True
+        else:
+            try:
+                from faster_whisper import download_model
+            except ImportError:
+                from faster_whisper.utils import download_model
+            download_model(args.model, local_files_only=True)  # DL せずキャッシュ確認
+            _cached = True
+    except Exception:
+        _cached = False
+    if _cached:
+        log("  loading model（キャッシュ済み・DL 不要）...")
+    else:
+        log("  loading model（未キャッシュ → HuggingFace から初回 DL, ~1.5GB）...")
     model = stable_whisper.load_faster_whisper(
         args.model, device=device, compute_type=compute, cpu_threads=args.threads)
 
