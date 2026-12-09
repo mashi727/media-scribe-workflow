@@ -1,0 +1,45 @@
+# 話者識別バイクオフ manifest（スキーマ例）
+# 設計・判定ルール: docs/diarization-bakeoff.md（FROZEN）
+# パスは本ファイルからの相対（絶対パスも可）。
+
+# ドメイン指標の既定の指揮者 id（clip ごとに上書き可）。
+conductor_id: conductor
+
+# 採点設定（docs §2）。collar/overlap を明記せず比較しない。
+scoring:
+  collar: 0.25          # NIST 慣例。境界 ±0.25s を採点除外
+  resolution: 0.01      # ドメイン指標のフレーム刻み（秒）
+  skip_overlap: false   # DER/JER で重なりを採点に含める
+
+# 出場者（docs §1.1）。builtin か cmd。
+#   cmd 中の {media}{hyp}{enroll}{lang} が置換される。cmd は {hyp} に RTTM を書くこと。
+systems:
+  oracle:    { builtin: oracle }          # 配管健全性チェック（F1≈1.0）
+  single:    { builtin: single }          # 素朴な 1 話者基準線
+  # --- 実モデルは次フェーズでラッパを作る。契約だけ示す ---
+  # pyannote:     { cmd: "diar-pyannote {media} -o {hyp}" }
+  # sortformer:   { cmd: "diar-sortformer {media} -o {hyp}" }
+  # sortformer+ts:{ cmd: "diar-sortformer {media} --enroll {enroll} -o {hyp}" }
+
+# 因子（docs §1.2）。直積に展開される。主格子は {systems} × music_suppress のみ推奨。
+factors:
+  music_suppress: [off, on]
+  # num_speakers: [oracle, est]   # 診断 ablation は勝者に対してのみ
+  # vad: [native, oracle]
+
+# 評価クリップ（docs §3: 層化サンプリング。ランダム禁止）。
+clips:
+  - id: 20261129_ja_01
+    media: ../../some/path/OK3.m4a       # 任意（builtin のみなら無くてよい）
+    ref: ref/20261129_ja_01.rttm         # 人手正解 RTTM（必須）
+    ref2: ref/20261129_ja_01.ann2.rttm   # 第2アノテーション（任意）→ IAA ノイズ床（§3.3/§5）
+    ref_seglst: ref/20261129_ja_01.seglst.json  # cpWER 用（任意）
+    lang: ja
+    conductor_id: conductor
+    enroll: enroll/20261129_cond.wav     # target-speaker 系で使用（評価区間外）
+    strata: [non-conductor, overlap]     # 層化タグ（diar-aggregate の集約・記録用）
+
+  - id: 20261208_en_aoc01
+    ref: ref/20261208_en_aoc01.rttm
+    lang: en
+    strata: [multi-speaker]
