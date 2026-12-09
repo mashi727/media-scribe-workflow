@@ -1,0 +1,14 @@
+# スモーク用 manifest（モデル不要・配管の端から端まで）。
+# 実行: bin/advanced/diar-bakeoff eval/diar/fixtures/manifest.smoke.yaml --out /tmp/bake_smoke
+#   oracle は指揮者 F1≈1.0、single は非指揮者 recall 0 になれば配管は健全。
+conductor_id: conductor
+scoring:
+  collar: 0.0
+  resolution: 0.01
+systems:
+  oracle: { builtin: oracle }
+  single: { builtin: single }
+clips:
+  - id: smoke
+    ref: ref/smoke.rttm
+    lang: ja

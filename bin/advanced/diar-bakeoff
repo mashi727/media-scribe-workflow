@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""diar-bakeoff — 話者識別バイクオフの配管ランナー（雛形）。
+
+設計・判定ルール: docs/diarization-bakeoff.md（FROZEN）。本コマンドは manifest を読み、
+各システム × 因子組合せで仮説 RTTM を得て、参照 RTTM と突き合わせて採点するだけの「配管」。
+diarization のモデルロジックは持たない（各系は builtin か、manifest の cmd 経由の外部陶器）。
+
+builtin システム（モデル無しで配管を回すため）:
+    oracle   仮説 = 参照のコピー（スコアラの健全性確認。指揮者 F1 ≈ 1.0 になるはず）
+    single   全発話を 1 話者へ（素朴な基準線。非指揮者ターンを取りこぼす＝noncond_recall 0）
+
+外部システム（manifest の cmd）: "<wrapper> {media} -o {hyp}" 形式。実モデル(pyannote/Sortformer/
+target-speaker)のラッパは次フェーズで作る。本雛形は I/O・採点・来歴・因子展開までを提供する。
+
+使い方:
+    diar-bakeoff eval/diar/manifest.example.yaml --out /tmp/bake
+    diar-bakeoff manifest.yaml --systems oracle,single --dry-run
+    diar-bakeoff --selftest        # モデル無しで配管の端から端まで自己診断
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# 共有ライブラリ（eval/diar/diarlib.py）を import する。
+_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPO / "eval" / "diar"))
+import diarlib as D  # noqa: E402
+
+_C = {"g": "\033[0;32m", "y": "\033[1;33m", "r": "\033[0;31m", "b": "\033[0;34m", "0": "\033[0m"}
+
+
+def c(tag: str, s: str) -> str:
+    return f"{_C[tag]}{s}{_C['0']}" if sys.stderr.isatty() else s
+
+
+def info(s: str) -> None:
+    print(c("b", "• ") + s, file=sys.stderr)
+
+
+def warn(s: str) -> None:
+    print(c("y", "! ") + s, file=sys.stderr)
+
+
+def err(s: str) -> None:
+    print(c("r", "✘ ") + s, file=sys.stderr)
+
+
+def show(cmd: list[str]) -> None:
+    print("  $ " + " ".join(shlex.quote(x) for x in cmd), file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# システム: 仮説 RTTM を生成する
+# ---------------------------------------------------------------------------
+def produce_hyp(system: str, spec: dict, clip: dict, hyp_path: Path, dry: bool) -> bool:
+    """仮説 RTTM を hyp_path へ書く。成功で True。"""
+    hyp_path.parent.mkdir(parents=True, exist_ok=True)
+    builtin = spec.get("builtin")
+    if builtin == "oracle":
+        if dry:
+            info(f"[{system}] oracle: cp ref → {hyp_path.name}")
+            return True
+        D.write_rttm(hyp_path, D.read_rttm(clip["_ref"]), clip["id"])
+        return True
+    if builtin == "single":
+        if dry:
+            info(f"[{system}] single: ref 全区間 → 1 話者 → {hyp_path.name}")
+            return True
+        ref = D.read_rttm(clip["_ref"])
+        D.write_rttm(hyp_path, [D.Segment(s.start, s.dur, "spk1") for s in ref], clip["id"])
+        return True
+    if builtin:
+        warn(f"[{system}] 未知の builtin: {builtin}（skip）")
+        return False
+    cmd_tmpl = spec.get("cmd")
+    if not cmd_tmpl:
+        warn(f"[{system}] builtin も cmd も無い（skip）")
+        return False
+    cmd = cmd_tmpl.format(
+        media=clip.get("_media", ""), hyp=str(hyp_path),
+        enroll=clip.get("_enroll", ""), lang=clip.get("lang", ""),
+    )
+    show(shlex.split(cmd))
+    if dry:
+        return True
+    rc = subprocess.run(shlex.split(cmd)).returncode
+    if rc != 0:
+        err(f"[{system}] cmd が rc={rc}（skip）")
+        return False
+    if not hyp_path.exists():
+        err(f"[{system}] cmd が {hyp_path} を出力しなかった（skip）")
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 採点
+# ---------------------------------------------------------------------------
+def score_one(clip: dict, hyp_path: Path, collar: float, resolution: float,
+              skip_overlap: bool) -> dict:
+    ref = D.read_rttm(clip["_ref"])
+    hyp = D.read_rttm(hyp_path)
+    cond = clip.get("conductor_id") or clip.get("_conductor_id") or "conductor"
+    row = {"conductor_id": cond}
+    row.update(D.domain_metrics(ref, hyp, cond, resolution, collar))
+    row["dj"] = D.der_jer(ref, hyp, collar, skip_overlap)
+    # cpWER は参照・仮説の SegLST が揃うときだけ（雛形では参照があれば試す）。
+    ref_sl = clip.get("_ref_seglst")
+    hyp_sl = hyp_path.with_suffix(".seglst.json")
+    if ref_sl and Path(ref_sl).exists() and hyp_sl.exists():
+        row["cpwer"] = D.cpwer(D.read_seglst(ref_sl), D.read_seglst(hyp_sl))
+    else:
+        row["cpwer"] = {"available": False, "reason": "SegLST 参照/仮説が未整備"}
+    return row
+
+
+def _resolve(base: Path, p: str | None) -> str | None:
+    if not p:
+        return None
+    q = Path(p)
+    return str(q if q.is_absolute() else (base / q))
+
+
+def run_bakeoff(manifest_path: Path, out_dir: Path, only_systems: set[str] | None,
+                only_clips: set[str] | None, collar_cli: float | None, dry: bool) -> int:
+    man = D.load_manifest(manifest_path)
+    base = manifest_path.resolve().parent
+    scoring = man.get("scoring", {})
+    collar = collar_cli if collar_cli is not None else float(scoring.get("collar", 0.25))
+    resolution = float(scoring.get("resolution", 0.01))
+    skip_overlap = bool(scoring.get("skip_overlap", False))
+    man_conductor = man.get("conductor_id", "conductor")
+
+    systems = man.get("systems", {})
+    if only_systems:
+        systems = {k: v for k, v in systems.items() if k in only_systems}
+    clips = man.get("clips", [])
+    if only_clips:
+        clips = [cl for cl in clips if cl.get("id") in only_clips]
+    combos = D.expand_factors(man.get("factors"))
+
+    if not systems or not clips:
+        err("manifest に systems / clips がありません")
+        return 1
+
+    info(f"manifest: {manifest_path}")
+    info(f"systems: {', '.join(systems)} / clips: {len(clips)} / 因子組合せ: {len(combos)}")
+    info(f"collar={collar} resolution={resolution} skip_overlap={skip_overlap}"
+         f"{'  [DRY-RUN]' if dry else ''}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows: list[dict] = []
+    for clip in clips:
+        clip["_media"] = _resolve(base, clip.get("media"))
+        clip["_ref"] = _resolve(base, clip.get("ref"))
+        clip["_enroll"] = _resolve(base, clip.get("enroll"))
+        clip["_ref_seglst"] = _resolve(base, clip.get("ref_seglst"))
+        clip.setdefault("_conductor_id", man_conductor)
+        if not clip["_ref"] or not Path(clip["_ref"]).exists():
+            warn(f"clip {clip.get('id')}: ref RTTM が無い（skip）")
+            continue
+        for system, spec in systems.items():
+            for combo in combos:
+                tag = D.combo_tag(combo)
+                hyp_path = out_dir / "hyp" / system / f"{clip['id']}__{tag}.rttm"
+                t0 = time.time()
+                ok = produce_hyp(system, spec, clip, hyp_path, dry)
+                if not ok or dry:
+                    continue
+                sc = score_one(clip, hyp_path, collar, resolution, skip_overlap)
+                elapsed = time.time() - t0
+                rows.append({"system": system, "clip": clip["id"], "combo": tag, **sc})
+                # 来歴 meta（docs §6）
+                meta = {
+                    "system": system, "spec": spec, "clip": clip["id"], "combo": combo,
+                    "collar": collar, "resolution": resolution, "skip_overlap": skip_overlap,
+                    "media_sha256": D.sha256_file(clip["_media"]) if clip["_media"] else None,
+                    "ref_sha256": D.sha256_file(clip["_ref"]),
+                    "scorer": {"der_jer": "pyannote.metrics", "cpwer": "meeteval"},
+                    "elapsed_sec": round(elapsed, 3),
+                }
+                mp = out_dir / "runs" / f"{system}__{clip['id']}__{tag}.meta.json"
+                mp.parent.mkdir(parents=True, exist_ok=True)
+                mp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    if dry:
+        info("DRY-RUN 完了（採点なし）")
+        return 0
+    _write_results(out_dir, rows)
+    return 0
+
+
+def _fmt(x) -> str:
+    return f"{x:.3f}" if isinstance(x, float) and x == x else ("—" if x != x else str(x))
+
+
+def _write_results(out_dir: Path, rows: list[dict]) -> None:
+    cols = ["system", "clip", "combo", "conductor_f1", "noncond_recall",
+            "conductor_precision", "conductor_recall", "der", "miss", "false_alarm",
+            "confusion", "jer", "cpwer"]
+    tsv = [["system", "clip", "combo", "cond_f1", "noncond_recall", "cond_prec",
+            "cond_rec", "der", "miss", "fa", "conf", "jer", "cpwer"]]
+    for r in rows:
+        dj = r.get("dj", {})
+        cp = r.get("cpwer", {})
+        line = [
+            r["system"], r["clip"], r["combo"],
+            _fmt(r.get("conductor_f1", float("nan"))),
+            _fmt(r.get("noncond_recall", float("nan"))),
+            _fmt(r.get("conductor_precision", float("nan"))),
+            _fmt(r.get("conductor_recall", float("nan"))),
+            _fmt(dj.get("der", float("nan"))) if dj.get("available") else "n/a",
+            _fmt(dj.get("miss", float("nan"))) if dj.get("available") else "n/a",
+            _fmt(dj.get("false_alarm", float("nan"))) if dj.get("available") else "n/a",
+            _fmt(dj.get("confusion", float("nan"))) if dj.get("available") else "n/a",
+            _fmt(dj.get("jer", float("nan"))) if dj.get("available") else "n/a",
+            _fmt(cp.get("cpwer", float("nan"))) if cp.get("available") else "n/a",
+        ]
+        tsv.append(line)
+    path = out_dir / "results.tsv"
+    path.write_text("\n".join("\t".join(r) for r in tsv) + "\n", encoding="utf-8")
+    # 画面サマリ
+    print(file=sys.stderr)
+    info(f"結果: {path}")
+    widths = [max(len(r[i]) for r in tsv) for i in range(len(tsv[0]))]
+    for i, r in enumerate(tsv):
+        line = "  ".join(x.ljust(widths[j]) for j, x in enumerate(r))
+        print(c("g", line) if i == 0 else line, file=sys.stderr)
+    if rows and not rows[0].get("dj", {}).get("available"):
+        warn("DER/JER は pyannote.metrics 未導入のため n/a（ドメイン指標のみ）。"
+             "凍結採用の実測には pyannote.metrics を入れること。")
+
+
+# ---------------------------------------------------------------------------
+# セルフテスト（モデル無しで配管を端から端まで検証）
+# ---------------------------------------------------------------------------
+def selftest() -> int:
+    info("selftest: 合成 ref で oracle / single を採点")
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        ref = [D.Segment(0.0, 5.0, "conductor"), D.Segment(5.0, 2.0, "player_a"),
+               D.Segment(7.0, 3.0, "conductor")]
+        ref_path = tdp / "ref" / "smoke.rttm"
+        ref_path.parent.mkdir(parents=True)
+        D.write_rttm(ref_path, ref, "smoke")
+
+        man = {
+            "conductor_id": "conductor",
+            "scoring": {"collar": 0.0, "resolution": 0.01},
+            "systems": {"oracle": {"builtin": "oracle"}, "single": {"builtin": "single"}},
+            "clips": [{"id": "smoke", "ref": "ref/smoke.rttm", "lang": "ja"}],
+        }
+        man_path = tdp / "manifest.yaml"
+        import yaml
+        man_path.write_text(yaml.safe_dump(man, allow_unicode=True), encoding="utf-8")
+
+        rc = run_bakeoff(man_path, tdp / "out", None, None, None, dry=False)
+        if rc != 0:
+            err("selftest: ランナーが非 0")
+            return 1
+
+        # 検証: oracle は指揮者 F1 ≈ 1.0 ・ 非指揮者 recall == 1.0。
+        #       single は非指揮者ターンを取りこぼす（noncond_recall == 0.0）。
+        ref_segs = D.read_rttm(ref_path)
+        oracle = D.read_rttm(tdp / "out" / "hyp" / "oracle" / "smoke__base.rttm")
+        single = D.read_rttm(tdp / "out" / "hyp" / "single" / "smoke__base.rttm")
+        mo = D.domain_metrics(ref_segs, oracle, "conductor", 0.01, 0.0)
+        ms = D.domain_metrics(ref_segs, single, "conductor", 0.01, 0.0)
+        ok = True
+        if not (mo["conductor_f1"] > 0.99 and mo["noncond_recall"] > 0.99):
+            err(f"selftest: oracle 期待外 {mo}")
+            ok = False
+        if not (ms["noncond_recall"] < 0.01):
+            err(f"selftest: single は非指揮者を取りこぼすはず {ms}")
+            ok = False
+        dj = D.der_jer(ref_segs, oracle, 0.0)
+        info(f"selftest: oracle F1={mo['conductor_f1']:.3f} noncond_recall={mo['noncond_recall']:.3f}")
+        info(f"selftest: single noncond_recall={ms['noncond_recall']:.3f}（取りこぼし確認）")
+        info(f"selftest: DER scorer available={dj.get('available')}"
+             + (f" der={dj.get('der'):.3f}" if dj.get("available") else f"（{dj.get('reason')}）"))
+        if ok:
+            print(c("g", "✓ selftest OK（配管は健全）"), file=sys.stderr)
+            return 0
+        return 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="話者識別バイクオフの配管ランナー（設計: docs/diarization-bakeoff.md）")
+    ap.add_argument("manifest", nargs="?", help="manifest.yaml（--selftest 時は不要）")
+    ap.add_argument("--out", default="bakeoff_out", help="出力先ディレクトリ（既定: bakeoff_out）")
+    ap.add_argument("--systems", help="対象システムをカンマ区切りで限定")
+    ap.add_argument("--clips", help="対象 clip id をカンマ区切りで限定")
+    ap.add_argument("--collar", type=float, help="採点 collar 秒（manifest を上書き）")
+    ap.add_argument("--dry-run", action="store_true", help="実行計画のみ（採点しない）")
+    ap.add_argument("--selftest", action="store_true", help="モデル無しで配管を自己診断")
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+    if not args.manifest:
+        err("manifest を指定してください（または --selftest）")
+        return 2
+    only_sys = set(args.systems.split(",")) if args.systems else None
+    only_clips = set(args.clips.split(",")) if args.clips else None
+    return run_bakeoff(Path(args.manifest), Path(args.out), only_sys, only_clips,
+                       args.collar, args.dry_run)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
