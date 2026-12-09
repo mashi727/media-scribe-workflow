@@ -12,10 +12,12 @@ CLI フラグで与える（章ファイルには持たせない）。旧 .vce.j
 
 Options:
     -o, --output PATH     出力ファイルパス（デフォルト: プロジェクト設定に従う）
-    -e, --encoder ID      エンコーダ (libx264, h264_videotoolbox, hevc_videotoolbox)
+    -e, --encoder ID      エンコーダ (libx264, h264_videotoolbox, hevc_videotoolbox,
+                          h264_nvenc, hevc_nvenc)  ※*_nvenc は NVIDIA GPU 機用
     -q, --quality INDEX   品質インデックス (0=最高, 1=高, 2=中, 3=低)
     --cover-image PATH    カバー画像（音声のみのソース用）
     --overlay-title       チャプター名を映像に焼き込む
+    --overlay-position P  焼き込む位置（bottom-left/bottom-right/top-left/top-right/center）
     --no-chapters         チャプター埋め込みを無効化
     --no-cut              除外チャプター（--で始まる）をカットしない
     --dry-run             実行せずに計画を表示
@@ -24,6 +26,7 @@ Options:
 
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -126,36 +129,19 @@ def detect_system_font() -> str:
     return ""
 
 
-def escape_drawtext(text: str) -> str:
-    r"""drawtext の text= に渡す値をエスケープする
-
-    呼び出し側は結果を ``text='...'`` と単引用で囲み、``expansion=none`` を付ける。
-    この関数は自分で引用を閉じて ``'<本体>'`` を返すので、最終的には
-    ``text=''<本体>''`` となり、本体は**引用の外**で解釈される。
-
-    ffmpeg は値を2回ほどく（drawtext のオプション → フィルタグラフ）ので、
-    内側から順に2段エスケープする。
-
-    1. オプション段: ``\`` ``'`` ``:``
-    2. フィルタグラフ段: ``\`` ``'`` ``[`` ``]`` ``,`` ``;``
-
-    経緯（2026-10 に実測で特定）:
-
-    - ``'\''`` で引用を閉じて開き直す旧方式は、**エラーを出さずに空文字を描いた**。
-      ``130_Isn't She Lovely`` の章だけ曲名が消えていた。``\'`` に置換するさらに
-      前の方式は ``No such filter: '1315.718'`` で落ちていた。
-    - 引用の内側に残す方式は、``\`` を含む曲名を正しく描けなかった。
-    - ``%`` と ``\`` は drawtext の既定（``expansion=normal``）で展開用の記号として
-      読まれる。呼び出し側の ``expansion=none`` と組で、文字どおりに描かれる。
-
-    正しさは「何か描けたか」ではなく、``textfile``（エスケープ不要）で描いた画像と
-    **画素単位で一致するか**で確かめている（tests/test_vce_encode_drawtext.py）。
-    前後の空白は引用の外では落ちる（チャプター名は読み込み時に strip 済み）。
-    """
-    text = text.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
-    for ch in "\\'[],;":
-        text = text.replace(ch, "\\" + ch)
-    return "'" + text + "'"
+# 幾何補正とタイトル焼き込みは vce-split と共有する（bin/_vce_geometry.py）。
+# 同じ式を 2 本のスクリプトに置くと、片方だけ直したときに「まとめた版と
+# 曲ごとの版で絵が違う」という気づきにくい壊れ方をする。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _vce_geometry import (                                       # noqa: E402
+    DEFAULT_OVERLAY_POSITION,
+    OVERLAY_POSITIONS,
+    Transform,
+    build_title_overlays,
+    escape_drawtext,
+    quad_for_rotation,
+    rect_for_rotation,
+)
 
 
 @dataclass
@@ -165,6 +151,7 @@ class SourceFile:
     duration_ms: int = 0
     video_params: Optional['VideoParams'] = None
     is_audio_only: bool = False
+    transform: Optional['Transform'] = None
 
 
 @dataclass
@@ -659,6 +646,16 @@ def get_encoder_args(encoder_id: str, bitrate_kbps: int, crf: int) -> List[str]:
         return ['-c:v', 'h264_videotoolbox', '-b:v', f'{bitrate_kbps}k']
     elif encoder_id == "hevc_videotoolbox":
         return ['-c:v', 'hevc_videotoolbox', '-b:v', f'{bitrate_kbps}k', '-tag:v', 'hvc1']
+    elif encoder_id == "h264_nvenc":
+        # NVIDIA NVENC（Linux/WSL の GPU 機で使う。-cq に crf を流用し品質基準＋上限bitrate）
+        return ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr',
+                '-cq', str(crf), '-b:v', f'{bitrate_kbps}k',
+                '-maxrate', f'{bitrate_kbps * 2}k', '-bufsize', f'{bitrate_kbps * 2}k']
+    elif encoder_id == "hevc_nvenc":
+        return ['-c:v', 'hevc_nvenc', '-preset', 'p5', '-rc', 'vbr',
+                '-cq', str(crf), '-b:v', f'{bitrate_kbps}k',
+                '-maxrate', f'{bitrate_kbps * 2}k', '-bufsize', f'{bitrate_kbps * 2}k',
+                '-tag:v', 'hvc1']
     else:
         return ['-c:v', 'libx264', '-crf', str(crf), '-preset', 'medium']
 
@@ -748,7 +745,18 @@ class ProjectEncoder:
     def load_sources(self):
         """ソースファイルを読み込み、duration・映像パラメータを検出"""
         self.log("Loading sources...")
-        for i, source_name in enumerate(self.project.get('sources', [])):
+        for i, entry in enumerate(self.project.get('sources', [])):
+            # 旧形式は相対パスの文字列。幾何補正を持たせるために辞書も受ける。
+            # 既存プロジェクトを書き換えずに済むよう、両方を読む。
+            if isinstance(entry, dict):
+                source_name = entry.get('path')
+                if not source_name:
+                    raise ValueError(f"sources[{i}] に path がありません: {entry!r}")
+                transform = Transform.from_dict(entry.get('transform'))
+            else:
+                source_name = entry
+                transform = None
+
             source_path = self.project_dir / source_name
             if not source_path.exists():
                 raise FileNotFoundError(f"Source not found: {source_path}")
@@ -757,17 +765,28 @@ class ProjectEncoder:
             duration_ms = detect_duration_ms(source_path)
             audio_only = is_audio_file(source_path)
             video_params = None if audio_only else detect_video_params(source_path)
+            if transform and audio_only:
+                self.log(f"  [{i+1}] {source_name}: 音声のみなので transform を無視します")
+                transform = None
             self.sources.append(SourceFile(
                 path=source_path,
                 duration_ms=duration_ms,
                 video_params=video_params,
-                is_audio_only=audio_only
+                is_audio_only=audio_only,
+                transform=transform if transform and not transform.is_identity else None
             ))
             if audio_only:
                 self.log(f"  [{i+1}] {source_name} ({format_time_short(duration_ms)}, audio)")
             else:
                 params_str = f", {video_params}" if video_params else ""
                 self.log(f"  [{i+1}] {source_name} ({format_time_short(duration_ms)}{params_str})")
+                # 計画の時点で補正の有無が見えるようにする（--dry-run でも出る）
+                applied = self.sources[-1].transform
+                if applied:
+                    if applied.quad is not None:
+                        self.log(f"      transform: 台形補正（四隅指定）")
+                    else:
+                        self.log(f"      transform: 傾き補正 {applied.rotate_deg:+.2f}°")
 
     def load_chapters(self):
         """チャプターを読み込み"""
@@ -783,8 +802,15 @@ class ProjectEncoder:
                         output_path: Path, encoder_id: str,
                         bitrate_kbps: int, crf: int,
                         target_params: Optional[VideoParams] = None,
-                        source_params: Optional[VideoParams] = None) -> bool:
-        """セグメントを抽出（異なる解像度・FPS・インターレースはtarget_paramsに正規化）"""
+                        source_params: Optional[VideoParams] = None,
+                        overlay_chapters: Optional[List[ChapterInfo]] = None,
+                        overlay_position: str = DEFAULT_OVERLAY_POSITION,
+                        total_output_ms: int = 0) -> bool:
+        """セグメントを抽出（異なる解像度・FPS・インターレースはtarget_paramsに正規化）
+
+        `overlay_chapters` を渡すと章名を焼き込む。時刻は**出力側の時間軸**で
+        解釈し、このセグメントに重なる範囲だけを載せる。
+        """
         start_sec = segment.start_ms / 1000.0
         end_sec = segment.end_ms / 1000.0
 
@@ -820,10 +846,20 @@ class ProjectEncoder:
                 self.debug(f"FPS: {source_params.fps:.2f} → {target_params.fps:.2f}")
 
         # 1. デインターレース（インターレースソースの場合）
+        #    幾何補正より必ず前。インターレースのまま回すとフィールドが混ざる。
         if needs_deinterlace:
             video_filters.append("yadif=mode=1")
 
-        # 2. スケーリング（アスペクト比を維持してパディング）
+        # 2. 幾何補正（傾き・台形）
+        #    scale/pad より前に置く。後に置くと、パディングした黒ごと回ることになる。
+        #    SAR≠1 のまま回すと斜めに歪むので、ここで先に正方形画素にしておく。
+        if source.transform and source_params:
+            if source_params.sar_num != source_params.sar_den:
+                video_filters.append("setsar=1")
+            video_filters.append(source.transform.filter_str(
+                source_params.display_width, source_params.display_height))
+
+        # 3. スケーリング（アスペクト比を維持してパディング）
         if needs_scale:
             video_filters.append(
                 f"scale={target_params.width}:{target_params.height}:"
@@ -831,13 +867,27 @@ class ProjectEncoder:
                 f"pad={target_params.width}:{target_params.height}:(ow-iw)/2:(oh-ih)/2"
             )
 
-        # 3. SAR=1:1に設定（正方形ピクセル）- スケーリング時は必須
+        # 4. SAR=1:1に設定（正方形ピクセル）- スケーリング時は必須
         if needs_scale or needs_deinterlace:
             video_filters.append("setsar=1")
 
         # 4. フレームレート変換
         if needs_fps:
             video_filters.append(f"fps={target_params.fps_num}/{target_params.fps_den}")
+
+        # 5. 章名の焼き込み
+        #    **必ず最後**。perspective より前に置くと字まで台形に歪み、scale より
+        #    前だと字の大きさが出力解像度で変わる。
+        if overlay_chapters:
+            font_path = detect_system_font()
+            if font_path:
+                video_filters.extend(build_title_overlays(
+                    overlay_chapters, font_path, overlay_position,
+                    window_start_ms=segment.output_start_ms,
+                    window_end_ms=segment.output_start_ms + segment.duration_ms,
+                    fallback_end_ms=total_output_ms))
+            else:
+                self.log("  WARNING: No system font found, skipping title overlay")
 
         video_filter_str = ",".join(video_filters)
         filter_complex = (
@@ -848,8 +898,12 @@ class ProjectEncoder:
 
         encoder_args = get_encoder_args(encoder_id, bitrate_kbps, crf)
 
-        cmd = [
-            ffmpeg, '-y', '-hide_banner', '-loglevel', 'warning',
+        cmd = [ffmpeg, '-y', '-hide_banner', '-loglevel', 'warning']
+        if 'nvenc' in (encoder_id or ''):
+            # NVIDIA GPU: デコードも GPU(NVDEC)で行い、CPU ソフトデコードの律速を外す。
+            # drawtext 等の CPU フィルタは auto-download された CPU フレームで動くので併用可。
+            cmd += ['-hwaccel', 'cuda']
+        cmd += [
             '-i', str(source.path),
             '-filter_complex', filter_complex,
             '-map', '[v]', '-map', '[a]',
@@ -975,7 +1029,8 @@ class ProjectEncoder:
                                   bitrate_kbps: int, crf: int,
                                   chapters: Optional[List[ChapterInfo]] = None,
                                   total_duration_ms: int = 0,
-                                  overlay_title: bool = False) -> bool:
+                                  overlay_title: bool = False,
+                                  overlay_position: str = DEFAULT_OVERLAY_POSITION) -> bool:
         """音声とカバー画像を結合して動画を作成
 
         Args:
@@ -998,44 +1053,16 @@ class ProjectEncoder:
         # 動画フィルター構築
         vf_parts = []
 
-        # チャプター名焼き込み
+        # チャプター名焼き込み（位置は映像経路と同じ生成器から取る）
         if overlay_title and chapters:
             font_path = detect_system_font()
             if font_path:
-                self.log(f"  Overlay titles: {len(chapters)} chapters")
-
-                # 除外チャプター（--で始まる）を除外
-                valid_chapters = [ch for ch in chapters if not ch.title.startswith("--")]
-
-                for i, ch in enumerate(valid_chapters):
-                    start_sec = ch.local_time_ms / 1000.0
-                    # 次のチャプターの開始時間、または動画終了時間
-                    if i + 1 < len(valid_chapters):
-                        end_sec = valid_chapters[i + 1].local_time_ms / 1000.0
-                    else:
-                        end_sec = (total_duration_ms / 1000.0) if total_duration_ms > 0 else audio_duration_sec
-
-                    # テキストをエスケープ
-                    escaped_title = escape_drawtext(ch.title)
-
-                    # drawtext フィルター
-                    # フォントサイズ56px、半透明ボックス背景、中央配置
-                    drawtext = (
-                        f"drawtext=fontfile='{font_path}':"
-                        f"text='{escaped_title}':"
-                        f"expansion=none:"
-                        f"fontsize=56:"
-                        f"fontcolor=white:"
-                        f"borderw=2:"
-                        f"bordercolor=black:"
-                        f"box=1:"
-                        f"boxcolor=black@0.6:"
-                        f"boxborderw=15:"
-                        f"x=(w-text_w)/2:"
-                        f"y=h*0.325-th/2:"
-                        f"enable='between(t,{start_sec:.3f},{end_sec:.3f})'"
-                    )
-                    vf_parts.append(drawtext)
+                self.log(f"  Overlay titles: {len(chapters)} chapters ({overlay_position})")
+                end_ms = total_duration_ms if total_duration_ms > 0 \
+                    else int(audio_duration_sec * 1000)
+                vf_parts.extend(build_title_overlays(
+                    chapters, font_path, overlay_position,
+                    window_start_ms=0, window_end_ms=end_ms, fallback_end_ms=end_ms))
             else:
                 self.log("  WARNING: No system font found, skipping title overlay")
 
@@ -1204,6 +1231,7 @@ class ProjectEncoder:
                cut_excluded: bool = True,
                cover_image: Optional[Path] = None,
                overlay_title: bool = False,
+               overlay_position: str = DEFAULT_OVERLAY_POSITION,
                source_override: Optional[Path] = None,
                max_height: Optional[int] = None,
                youtube_chapters: bool = False,
@@ -1259,7 +1287,11 @@ class ProjectEncoder:
 
             # 出力パス決定
             if output_path is None:
-                output_dir = Path(self.project.get('output_dir', str(self.project_dir)))
+                # chaptr は出力先未指定を `"output_dir": null` と書く。`.get(key, 既定)`
+                # はキーが在れば既定を返さないので、None がそのまま Path() に渡って
+                # TypeError で落ちていた。値は .vce.json からの相対なので基準も与える。
+                raw_dir = self.project.get('output_dir')
+                output_dir = (self.project_dir / raw_dir) if raw_dir else self.project_dir
                 output_base = self.project.get('output_base', self.project_path.stem)
                 output_path = output_dir / f"{output_base}_encoded.mp4"
 
@@ -1393,7 +1425,8 @@ class ProjectEncoder:
                                                       encoder_id, bitrate, crf,
                                                       chapters=adjusted_chapters,
                                                       total_duration_ms=total_duration,
-                                                      overlay_title=overlay_title):
+                                                      overlay_title=overlay_title,
+                                                      overlay_position=overlay_position):
                     return False
                 self.log(f"  Created video with cover image")
 
@@ -1444,6 +1477,14 @@ class ProjectEncoder:
                             source.video_params.sar_num != 1 or
                             source.video_params.sar_den != 1
                         )
+                    # 幾何補正があるなら素通しできない。ここを忘れると、
+                    # 区間がソース全体を覆う（＝切り出しの無い）プロジェクトで
+                    # 補正が黙って効かない。
+                    if source.transform:
+                        source_needs_processing = True
+                    # 焼き込みも同じ。素通しすると字が乗らない。
+                    if overlay_title:
+                        source_needs_processing = True
 
                     can_skip = (
                         segment.start_ms == 0 and
@@ -1465,7 +1506,10 @@ class ProjectEncoder:
                     if not self.extract_segment(
                         source, segment, temp_file, encoder_id, bitrate, crf,
                         target_params=target_params,
-                        source_params=source.video_params
+                        source_params=source.video_params,
+                        overlay_chapters=adjusted_chapters if overlay_title else None,
+                        overlay_position=overlay_position,
+                        total_output_ms=total_duration
                     ):
                         return False
 
@@ -1559,8 +1603,10 @@ Examples:
     parser.add_argument('project', type=Path,
                         help='chaptr の章立て .txt（推奨・# source: 付き）または旧 .vce.json')
     parser.add_argument('-o', '--output', type=Path, help='出力ファイルパス')
-    parser.add_argument('-e', '--encoder', choices=['libx264', 'h264_videotoolbox', 'hevc_videotoolbox'],
-                        help='エンコーダ')
+    parser.add_argument('-e', '--encoder',
+                        choices=['libx264', 'h264_videotoolbox', 'hevc_videotoolbox',
+                                 'h264_nvenc', 'hevc_nvenc'],
+                        help='エンコーダ（*_videotoolbox=macOS GPU, *_nvenc=NVIDIA GPU）')
     parser.add_argument('-q', '--quality', type=int, choices=[0, 1, 2, 3], default=None,
                         help='品質 (0=最高, 1=高, 2=中, 3=低)')
     parser.add_argument('-b', '--bitrate', type=int, help='ビットレート (kbps)')
@@ -1574,6 +1620,10 @@ Examples:
     parser.add_argument('--no-srt', action='store_true',
                         help='SRT の自動検出と付け替えを行わない')
     parser.add_argument('--overlay-title', action='store_true', help='チャプター名を映像に焼き込む')
+    parser.add_argument('--overlay-position', choices=sorted(OVERLAY_POSITIONS),
+                        default=DEFAULT_OVERLAY_POSITION,
+                        help='焼き込む位置（既定: ' + DEFAULT_OVERLAY_POSITION
+                             + '）。center は従来の上寄り中央')
     parser.add_argument('--source', type=Path,
                         help='入力動画を差し替える（章立て .txt と同一時間軸の高品質マスター等）。'
                              '章立てを軽いプロキシで作り、書き出しは FHD マスターから、という運用向け')
@@ -1603,6 +1653,7 @@ Examples:
         cut_excluded=not args.no_cut,
         cover_image=args.cover_image,
         overlay_title=args.overlay_title,
+        overlay_position=args.overlay_position,
         source_override=args.source,
         max_height=(1080 if args.fhd else args.max_height),
         youtube_chapters=args.youtube_chapters,
