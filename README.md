@@ -290,26 +290,6 @@ msw-pipeline rehearsal.vce.json --srt rehearsal.srt -o report.pdf
 - [`docs/DESIGN_PRINCIPLES.md`](docs/DESIGN_PRINCIPLES.md) — 設計原則
 - [`docs/design/knowledge-layer-schema.md`](docs/design/knowledge-layer-schema.md) — **L3 知識層スキーマ** — 一次資料（決定論的 SoT）と解釈層を分離し、olog（型=object・射=morphism）＋豊穣＋層で知識構造を定義
 
-## 進行中（レビュー中の PR）
-
-> 2026-12-09 時点。相乗りしていた `vce-split-drop-excluded`（17 commits）を 4 テーマの PR に分割してレビュー中。すべて base は `main`。
-
-| PR | ブランチ | 内容 |
-|----|---------|------|
-| [#1](https://github.com/mashi727/media-scribe-workflow/pull/1) | `feat/vce-geometry-nvenc` | VCE 幾何補正・タイトル焼込・NVENC/GPU デコード・`--drop-excluded`（9 commits・pytest 125 passed） |
-| [#2](https://github.com/mashi727/media-scribe-workflow/pull/2) | `feat/transcribe-srt-nonja-kotoba` | `transcribe-srt` を非 ja 指定で kotoba 既定除外（2 commits） |
-| [#3](https://github.com/mashi727/media-scribe-workflow/pull/3) | `feat/diarization-bakeoff` | 話者識別バイクオフ（設計凍結＋統計・集約層、3 commits・selftest OK） |
-| [#4](https://github.com/mashi727/media-scribe-workflow/pull/4) | `docs/worklog-2026-12` | worklog 2026-12（3 commits・docs のみ） |
-
-- **マージ順**: #1 → #2（両者が `CLAUDE.md` の「実装済みタスク」に別々の 1 行を追記するため、後の側のみ軽微な rebase）。#3 / #4 は任意順。
-- **マージ後に削除**: `vce-split-drop-excluded` は 4 PR の統合とツリーがバイト一致（全部入り・無損失）のため、マージ完了後に削除する。
-
-  ```bash
-  git push origin --delete vce-split-drop-excluded
-  ```
-
-<sub>この節はレビュー期間中の覚書。4 PR がマージされ次第、削除してよい。</sub>
-
 ## License
 
 MIT — see [LICENSE](LICENSE).
