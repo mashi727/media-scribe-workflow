@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""diar-aggregate — バイクオフ結果の統計集計（§5）と暫定採用判定（§0）。
+
+設計・判定ルール: docs/diarization-bakeoff.md（FROZEN）。本コマンドは配管の後段で、
+diar-bakeoff が出す <out>/results.jsonl（ファイル×system×combo の素点）を読み、
+
+  - system×combo ごとに総時間 micro-average（DER 慣例・§5）とファイル別分布、
+  - ファイル単位 bootstrap で主指標・非指揮者 recall の 95% CI（§5）、
+  - baseline との対応ありペア差（bootstrap CI ＋ 符号検定・§5）、
+  - IAA（ノイズ床）を併記し、床未満の差は「引き分け」と記す（§3.3/§5）、
+  - §0 判定ルール（主指標最小・非指揮者 recall≥0.80・CI/床）で暫定 verdict、
+
+を出す。モデルを持たない「配管」であり、素点の算出は diar-bakeoff / diarlib が行う。
+cpWER は語数重み micro に必要な per-file 語数を持たないため macro（ファイル平均）＋CI のみ。
+
+使い方:
+    diar-aggregate bakeoff_out --baseline pyannote
+    diar-aggregate bakeoff_out --metric der --baseline pyannote --combo music_suppress-off
+    diar-aggregate --selftest
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPO / "eval" / "diar"))
+import diarlib as D  # noqa: E402
+
+_C = {"g": "\033[0;32m", "y": "\033[1;33m", "r": "\033[0;31m", "b": "\033[0;34m", "0": "\033[0m"}
+
+
+def c(tag: str, s: str) -> str:
+    return f"{_C[tag]}{s}{_C['0']}" if sys.stderr.isatty() else s
+
+
+def info(s: str) -> None:
+    print(c("b", "• ") + s, file=sys.stderr)
+
+
+def warn(s: str) -> None:
+    print(c("y", "! ") + s, file=sys.stderr)
+
+
+def err(s: str) -> None:
+    print(c("r", "✘ ") + s, file=sys.stderr)
+
+
+# 主指標の向き（小さいほど良い / 大きいほど良い）。
+LOWER_BETTER = {"cpwer", "der"}
+HIGHER_BETTER = {"conductor_f1", "noncond_recall"}
+# micro-average できる指標（できない cpWER は macro のみ）。
+MICRO_OK = {"der", "conductor_f1", "noncond_recall"}
+
+
+def get_metric(row: dict, name: str):
+    """行から主指標の生値を取り出す（無ければ None）。"""
+    if name == "cpwer":
+        cp = row.get("cpwer") or {}
+        return cp.get("cpwer") if cp.get("available") else None
+    if name == "der":
+        dj = row.get("dj") or {}
+        return dj.get("der") if dj.get("available") else None
+    if name in ("conductor_f1", "noncond_recall"):
+        return row.get(name)
+    return None
+
+
+def choose_metric(rows: list[dict]) -> str:
+    """auto: 全行で cpWER が揃えば cpWER、だめなら DER、それも無ければ指揮者 F1。"""
+    if rows and all((r.get("cpwer") or {}).get("available") for r in rows):
+        return "cpwer"
+    if any((r.get("dj") or {}).get("available") for r in rows):
+        return "der"
+    return "conductor_f1"
+
+
+def _micro_conductor_f1(group: list[dict]) -> float:
+    tp = sum(r.get("conductor_tp", 0) for r in group)
+    fp = sum(r.get("conductor_fp", 0) for r in group)
+    fn = sum(r.get("conductor_fn", 0) for r in group)
+    prec = tp / (tp + fp) if (tp + fp) else float("nan")
+    rec = tp / (tp + fn) if (tp + fn) else float("nan")
+    return (2 * prec * rec / (prec + rec)) if (prec + rec) else float("nan")
+
+
+def _micro_noncond_recall(group: list[dict]) -> float:
+    hit = sum(r.get("noncond_hit_frames", 0) for r in group)
+    ref = sum(r.get("noncond_ref_frames", 0) for r in group)
+    return hit / ref if ref else float("nan")
+
+
+def micro_value(group: list[dict], metric: str):
+    """指標の micro-average（できる指標のみ。cpWER は None）。"""
+    if metric == "der":
+        md = D.micro_der([r.get("dj") for r in group])
+        return md.get("der") if md.get("available") else None
+    if metric == "conductor_f1":
+        return _micro_conductor_f1(group)
+    if metric == "noncond_recall":
+        return _micro_noncond_recall(group)
+    return None  # cpwer
+
+
+def summarize_group(group: list[dict], metric: str, n_boot: int, alpha: float,
+                    seed: int) -> dict:
+    vals = [get_metric(r, metric) for r in group]
+    macro = D.bootstrap_ci(vals, n_boot=n_boot, alpha=alpha, seed=seed)
+    micro = micro_value(group, metric)
+    clean = sorted(v for v in vals if v is not None and v == v)
+    dist = {
+        "min": clean[0] if clean else float("nan"),
+        "median": D._percentile(clean, 50),
+        "max": clean[-1] if clean else float("nan"),
+    }
+    md = D.micro_der([r.get("dj") for r in group])
+    return {
+        "n_files": len(group),
+        "metric": metric,
+        "headline": micro if micro is not None else macro["mean"],
+        "headline_kind": "micro" if micro is not None else "macro",
+        "micro": micro,
+        "macro_mean": macro["mean"], "ci_lo": macro["ci_lo"], "ci_hi": macro["ci_hi"],
+        "n_boot": macro["n_boot"],
+        "dist": dist,
+        "micro_conductor_f1": _micro_conductor_f1(group),
+        "micro_noncond_recall": _micro_noncond_recall(group),
+        "micro_der": md if md.get("available") else None,
+    }
+
+
+def iaa_floor(rows: list[dict]) -> dict:
+    """clip ごとの IAA（ノイズ床）を dedupe して平均。無ければ available False。"""
+    per_clip = {}
+    for r in rows:
+        v = r.get("iaa_der")
+        if v is not None and v == v:
+            per_clip.setdefault(r["clip"], v)
+    if not per_clip:
+        return {"available": False, "reason": "ref2（第2アノテーション）が未整備＝ノイズ床なし"}
+    vals = list(per_clip.values())
+    return {"available": True, "mean": sum(vals) / len(vals), "n_clips": len(vals),
+            "per_clip": per_clip}
+
+
+def aggregate_rows(rows: list[dict], metric: str, baseline: str | None,
+                   only_combo: str | None, n_boot: int, alpha: float, seed: int) -> dict:
+    if metric == "auto":
+        metric = choose_metric(rows)
+    lower = metric in LOWER_BETTER
+
+    # (system, combo) -> {clip: row}
+    groups: dict[tuple, dict] = {}
+    for r in rows:
+        if only_combo and r.get("combo") != only_combo:
+            continue
+        groups.setdefault((r["system"], r["combo"]), {})[r["clip"]] = r
+
+    floor = iaa_floor(rows)
+    summaries = {}
+    for (system, combo), byclip in groups.items():
+        summaries[f"{system}@{combo}"] = {
+            "system": system, "combo": combo,
+            **summarize_group(list(byclip.values()), metric, n_boot, alpha, seed),
+        }
+
+    # baseline との対応ありペア差（同一 combo・共通 clip）。
+    comparisons = []
+    if baseline:
+        for combo in sorted({cb for (_, cb) in groups}):
+            base = groups.get((baseline, combo))
+            if not base:
+                continue
+            for (system, cb), byclip in groups.items():
+                if cb != combo or system == baseline:
+                    continue
+                common = sorted(set(byclip) & set(base))
+                a = [get_metric(byclip[cl], metric) for cl in common]
+                b = [get_metric(base[cl], metric) for cl in common]
+                pb = D.paired_bootstrap(a, b, n_boot=n_boot, alpha=alpha, seed=seed)
+                ci_excl0 = pb["n_boot"] > 0 and (pb["ci_lo"] > 0 or pb["ci_hi"] < 0)
+                above_floor = (not floor["available"]) or abs(pb["diff_mean"]) >= floor["mean"]
+                better = (pb["diff_mean"] < 0) if lower else (pb["diff_mean"] > 0)
+                if not ci_excl0:
+                    verdict = "引き分け（CI が 0 を跨ぐ）"
+                elif not above_floor:
+                    verdict = "引き分け（差が IAA ノイズ床未満）"
+                else:
+                    verdict = ("有意に改善" if better else "有意に悪化") + f"（vs {baseline}）"
+                comparisons.append({
+                    "system": system, "baseline": baseline, "combo": combo,
+                    "n_common": len(common), **pb,
+                    "ci_excludes_0": ci_excl0, "above_floor": above_floor,
+                    "verdict": verdict,
+                })
+
+    # §0 暫定 verdict: combo ごとに主指標ベストを選び安全条件を検査。
+    verdicts = []
+    for combo in sorted({cb for (_, cb) in groups}):
+        entries = [v for v in summaries.values() if v["combo"] == combo
+                   and v["headline"] == v["headline"]]
+        if not entries:
+            continue
+        best = min(entries, key=lambda e: e["headline"]) if lower \
+            else max(entries, key=lambda e: e["headline"])
+        safe = (best["micro_noncond_recall"] == best["micro_noncond_recall"]
+                and best["micro_noncond_recall"] >= 0.80)
+        verdicts.append({
+            "combo": combo, "best_system": best["system"],
+            "best_headline": best["headline"], "headline_kind": best["headline_kind"],
+            "best_noncond_recall": best["micro_noncond_recall"],
+            "safety_pass": safe,
+            "note": ("採用候補" if safe else "安全条件 未達（非指揮者 recall<0.80）"),
+        })
+
+    return {
+        "metric": metric, "direction": "lower-better" if lower else "higher-better",
+        "baseline": baseline, "n_rows": len(rows),
+        "iaa_floor": floor, "summaries": summaries,
+        "comparisons": comparisons, "verdicts": verdicts,
+        "caveats": _caveats(metric, floor, summaries),
+    }
+
+
+def _caveats(metric: str, floor: dict, summaries: dict) -> list[str]:
+    cv = []
+    if metric == "cpwer":
+        cv.append("cpWER は per-file 語数を保存していないため macro（ファイル平均）＋CI のみ"
+                  "（語数重み micro は将来 meeteval 詳細出力を保存して対応）。")
+    if not floor["available"]:
+        cv.append("IAA ノイズ床なし（ref2 未整備）＝有意差判定は CI のみで暫定。§3.3 の二重"
+                  "アノテーションを入れるまで『勝った』と断定しない。")
+    if any(s["n_files"] < 2 for s in summaries.values()):
+        cv.append("ファイル数<2 の group があり bootstrap CI を出せない＝§7『本番』未満の暫定。"
+                  "§3 の層化 45–60 分・複数セッションを満たすこと。")
+    return cv
+
+
+def _fmt(x) -> str:
+    return f"{x:.3f}" if isinstance(x, (int, float)) and x == x else "—"
+
+
+def render(agg: dict) -> None:
+    m = agg["metric"]
+    print(file=sys.stderr)
+    info(f"主指標: {m}（{agg['direction']}） / baseline: {agg['baseline'] or '—'} / rows: {agg['n_rows']}")
+    fl = agg["iaa_floor"]
+    if fl["available"]:
+        info(f"IAA ノイズ床（mean DER, {fl['n_clips']} clip）: {_fmt(fl['mean'])}  "
+             f"← これ未満の差は引き分け")
+    else:
+        warn(f"IAA ノイズ床: なし（{fl['reason']}）")
+
+    # group サマリ表
+    head = ["system@combo", "n", f"{m}", "kind", "95%CI", "cond_f1μ", "nonrecμ", "DERμ"]
+    tbl = [head]
+    for key in sorted(agg["summaries"]):
+        s = agg["summaries"][key]
+        ci = f"[{_fmt(s['ci_lo'])},{_fmt(s['ci_hi'])}]" if s["n_boot"] else "—(n<2)"
+        derm = _fmt(s["micro_der"]["der"]) if s.get("micro_der") else "n/a"
+        tbl.append([key, str(s["n_files"]), _fmt(s["headline"]), s["headline_kind"], ci,
+                    _fmt(s["micro_conductor_f1"]), _fmt(s["micro_noncond_recall"]), derm])
+    _print_table(tbl)
+
+    if agg["comparisons"]:
+        print(file=sys.stderr)
+        info("baseline との対応ありペア差（diff = system − baseline・符号検定）")
+        head = ["system@combo", "n", "Δ", "95%CI", "p(sign)", "判定"]
+        tbl = [head]
+        for cmp in agg["comparisons"]:
+            ci = f"[{_fmt(cmp['ci_lo'])},{_fmt(cmp['ci_hi'])}]" if cmp["n_boot"] else "—(n<2)"
+            tbl.append([f"{cmp['system']}@{cmp['combo']}", str(cmp["n_common"]),
+                        _fmt(cmp["diff_mean"]), ci, _fmt(cmp["p_sign"]), cmp["verdict"]])
+        _print_table(tbl)
+
+    print(file=sys.stderr)
+    info("§0 暫定 verdict（combo ごと・主指標ベスト＋安全条件）")
+    for v in agg["verdicts"]:
+        line = (f"  [{v['combo']}] best={v['best_system']} "
+                f"{v['headline_kind']}={_fmt(v['best_headline'])} "
+                f"nonrecμ={_fmt(v['best_noncond_recall'])} → {v['note']}")
+        print(c("g", line) if v["safety_pass"] else c("y", line), file=sys.stderr)
+
+    if agg["caveats"]:
+        print(file=sys.stderr)
+        warn("限界（暫定である旨・docs §5/§7）:")
+        for cv in agg["caveats"]:
+            print("  - " + cv, file=sys.stderr)
+
+
+def _print_table(tbl: list[list[str]]) -> None:
+    widths = [max(len(r[i]) for r in tbl) for i in range(len(tbl[0]))]
+    for i, r in enumerate(tbl):
+        line = "  ".join(x.ljust(widths[j]) for j, x in enumerate(r))
+        print(c("g", line) if i == 0 else line, file=sys.stderr)
+
+
+def _write_outputs(out_dir: Path, agg: dict) -> None:
+    (out_dir / "aggregate.json").write_text(
+        json.dumps(agg, ensure_ascii=False, indent=1), encoding="utf-8")
+    # 平たい TSV（system×combo の headline/CI/micro 指標）
+    rows = [["system", "combo", "n", "metric", "value", "kind", "ci_lo", "ci_hi",
+             "cond_f1_micro", "noncond_recall_micro", "der_micro"]]
+    for key in sorted(agg["summaries"]):
+        s = agg["summaries"][key]
+        rows.append([s["system"], s["combo"], str(s["n_files"]), agg["metric"],
+                     _fmt(s["headline"]), s["headline_kind"],
+                     _fmt(s["ci_lo"]) if s["n_boot"] else "", _fmt(s["ci_hi"]) if s["n_boot"] else "",
+                     _fmt(s["micro_conductor_f1"]), _fmt(s["micro_noncond_recall"]),
+                     _fmt(s["micro_der"]["der"]) if s.get("micro_der") else ""])
+    (out_dir / "aggregate.tsv").write_text(
+        "\n".join("\t".join(r) for r in rows) + "\n", encoding="utf-8")
+
+
+def load_rows(results_path: Path) -> list[dict]:
+    return [json.loads(ln) for ln in results_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def run(out_dir: Path, metric: str, baseline: str | None, only_combo: str | None,
+        n_boot: int, alpha: float, seed: int) -> int:
+    rj = out_dir / "results.jsonl"
+    if not rj.exists():
+        err(f"{rj} が無い。先に diar-bakeoff を実行して results.jsonl を作ること。")
+        return 1
+    rows = load_rows(rj)
+    if not rows:
+        err("results.jsonl が空")
+        return 1
+    agg = aggregate_rows(rows, metric, baseline, only_combo, n_boot, alpha, seed)
+    _write_outputs(out_dir, agg)
+    render(agg)
+    print(file=sys.stderr)
+    info(f"集計: {out_dir / 'aggregate.json'}  /  {out_dir / 'aggregate.tsv'}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# セルフテスト（合成 jsonl で統計配管を端から端まで検証）
+# ---------------------------------------------------------------------------
+def selftest() -> int:
+    info("selftest: 合成 2 system × 6 clip で bootstrap/符号検定/床判定を検証")
+
+    def mkrow(system, clip, der_val, nonrec, iaa):
+        return {
+            "system": system, "clip": clip, "combo": "base", "strata": None,
+            "iaa_der": iaa, "conductor_id": "conductor",
+            "conductor_f1": 1 - der_val, "noncond_recall": nonrec,
+            "conductor_tp": 100, "conductor_fp": int(der_val * 50),
+            "conductor_fn": int(der_val * 50),
+            "noncond_ref_frames": 100, "noncond_hit_frames": int(nonrec * 100),
+            "dj": {"available": True, "der": der_val, "total_sec": 100.0,
+                   "miss_sec": der_val * 60, "false_alarm_sec": der_val * 20,
+                   "confusion_sec": der_val * 20},
+            "cpwer": {"available": False, "reason": "selftest"},
+        }
+
+    # A は一貫して B より DER が低い（全 clip で A<B）→ 符号検定は有意、CI は 0 を跨がない想定。
+    rows = []
+    a_der = [0.10, 0.12, 0.09, 0.11, 0.08, 0.13]
+    b_der = [0.18, 0.20, 0.17, 0.19, 0.16, 0.21]
+    for i in range(6):
+        cl = f"c{i}"
+        rows.append(mkrow("A", cl, a_der[i], 0.90, 0.05))   # 非指揮者 recall 0.90（安全条件 OK）
+        rows.append(mkrow("B", cl, b_der[i], 0.70, 0.05))   # B は recall 0.70（安全条件 NG）
+
+    agg = aggregate_rows(rows, "der", "B", None, n_boot=2000, alpha=0.05, seed=1)
+    ok = True
+
+    # 主指標 = der（lower better）。best は A。A の micro DER < B。
+    sa = agg["summaries"]["A@base"]
+    sb = agg["summaries"]["B@base"]
+    if not (sa["micro_der"]["der"] < sb["micro_der"]["der"]):
+        err(f"selftest: A の micro DER が B 以上 {sa['micro_der']['der']} vs {sb['micro_der']['der']}")
+        ok = False
+
+    # ペア差 A−B は負・CI が 0 を跨がない・符号検定 p 小。
+    cmpA = next(c for c in agg["comparisons"] if c["system"] == "A")
+    if not (cmpA["diff_mean"] < 0 and cmpA["ci_excludes_0"] and cmpA["p_sign"] <= 0.05):
+        err(f"selftest: A vs B の有意差が出ない {cmpA}")
+        ok = False
+    if "有意に改善" not in cmpA["verdict"]:
+        err(f"selftest: 判定が改善でない: {cmpA['verdict']}")
+        ok = False
+
+    # 床（IAA mean=0.05）: Δ≈0.08 > 0.05 なので床超え。
+    if not cmpA["above_floor"]:
+        err("selftest: Δ が IAA 床を超えていないと誤判定")
+        ok = False
+
+    # §0 verdict: best=A・安全条件 OK（recall 0.90）。
+    v = agg["verdicts"][0]
+    if not (v["best_system"] == "A" and v["safety_pass"]):
+        err(f"selftest: verdict 期待外 {v}")
+        ok = False
+
+    # 床未満の差は引き分けになること（床を大きく偽装して確認）。
+    rows2 = [dict(r, iaa_der=0.30) for r in rows]
+    agg2 = aggregate_rows(rows2, "der", "B", None, n_boot=2000, alpha=0.05, seed=1)
+    cmpA2 = next(c for c in agg2["comparisons"] if c["system"] == "A")
+    if cmpA2["above_floor"] or "床未満" not in cmpA2["verdict"]:
+        err(f"selftest: 床未満の引き分け判定にならない {cmpA2['verdict']}")
+        ok = False
+
+    info(f"selftest: A@base micro_der={sa['micro_der']['der']:.3f} / B@base={sb['micro_der']['der']:.3f}")
+    info(f"selftest: A−B Δ={cmpA['diff_mean']:.3f} CI=[{cmpA['ci_lo']:.3f},{cmpA['ci_hi']:.3f}] "
+         f"p(sign)={cmpA['p_sign']:.4f} → {cmpA['verdict']}")
+    info(f"selftest: 床偽装(0.30) → {cmpA2['verdict']}")
+    if ok:
+        print(c("g", "✓ selftest OK（統計配管は健全）"), file=sys.stderr)
+        return 0
+    return 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="バイクオフ結果の統計集計と暫定採用判定（設計: docs/diarization-bakeoff.md）")
+    ap.add_argument("out_dir", nargs="?", help="diar-bakeoff の出力先（results.jsonl を含む）")
+    ap.add_argument("--metric", default="auto",
+                    choices=["auto", "cpwer", "der", "conductor_f1", "noncond_recall"],
+                    help="主指標（既定 auto: cpWER→DER→指揮者F1 の順で存在するもの）")
+    ap.add_argument("--baseline", help="対応ありペア差の基準 system（例 pyannote）")
+    ap.add_argument("--combo", help="因子組合せを 1 つに限定（例 music_suppress-off）")
+    ap.add_argument("--n-boot", type=int, default=10000, help="bootstrap 反復数（既定 10000）")
+    ap.add_argument("--alpha", type=float, default=0.05, help="CI の有意水準（既定 0.05＝95%%CI）")
+    ap.add_argument("--seed", type=int, default=12345, help="bootstrap 乱数 seed（再現性）")
+    ap.add_argument("--selftest", action="store_true", help="合成データで統計配管を自己診断")
+    args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
+    if not args.out_dir:
+        err("出力先ディレクトリを指定してください（または --selftest）")
+        return 2
+    return run(Path(args.out_dir), args.metric, args.baseline, args.combo,
+               args.n_boot, args.alpha, args.seed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

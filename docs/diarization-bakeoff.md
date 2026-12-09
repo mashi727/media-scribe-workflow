@@ -197,3 +197,9 @@ scoring:
 ## 改訂履歴
 
 - 2026-12-09: 初版・凍結（FROZEN）。§0 判定ルール／§2 指標／§3 golden set を事前登録。
+- 2026-12-09: §7 本番フェーズに着手。統計・集約層を実装（`bin/advanced/diar-aggregate`）＝
+  §5（micro-average・ファイル単位 bootstrap CI・対応あり符号検定）と §3.3/§5 の IAA ノイズ床、
+  §0 判定ルールの暫定 verdict。`diar-bakeoff` は素点を `results.jsonl` に出すよう拡張し、
+  clip に `ref2`（第2アノテーション）があれば IAA を算出する。設計本文（§0/§2/§3）は不変。
+  未着手: 実モデルラッパ（pyannote/Sortformer/target-speaker・Zeus 実行）、music 抑制
+  フロントエンド、層化 golden set の人手アノテーション。

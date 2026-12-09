@@ -167,6 +167,15 @@ def run_bakeoff(manifest_path: Path, out_dir: Path, only_systems: set[str] | Non
         if not clip["_ref"] or not Path(clip["_ref"]).exists():
             warn(f"clip {clip.get('id')}: ref RTTM が無い（skip）")
             continue
+        # IAA（ノイズ床・docs §3.3/§5）: clip に ref2（第2アノテーション）があれば1回だけ算出。
+        clip["_ref2"] = _resolve(base, clip.get("ref2"))
+        clip["_iaa_der"] = None
+        if not dry and clip["_ref2"] and Path(clip["_ref2"]).exists():
+            iaa = D.iaa_der(D.read_rttm(clip["_ref"]), D.read_rttm(clip["_ref2"]),
+                            collar, skip_overlap)
+            clip["_iaa_der"] = iaa.get("der") if iaa.get("available") else None
+            if clip["_iaa_der"] is None:
+                warn(f"clip {clip.get('id')}: IAA 算出不可（{iaa.get('reason', '')}）")
         for system, spec in systems.items():
             for combo in combos:
                 tag = D.combo_tag(combo)
@@ -177,7 +186,9 @@ def run_bakeoff(manifest_path: Path, out_dir: Path, only_systems: set[str] | Non
                     continue
                 sc = score_one(clip, hyp_path, collar, resolution, skip_overlap)
                 elapsed = time.time() - t0
-                rows.append({"system": system, "clip": clip["id"], "combo": tag, **sc})
+                rows.append({"system": system, "clip": clip["id"], "combo": tag,
+                             "strata": clip.get("strata"), "iaa_der": clip.get("_iaa_der"),
+                             **sc})
                 # 来歴 meta（docs §6）
                 meta = {
                     "system": system, "spec": spec, "clip": clip["id"], "combo": combo,
@@ -227,9 +238,21 @@ def _write_results(out_dir: Path, rows: list[dict]) -> None:
         tsv.append(line)
     path = out_dir / "results.tsv"
     path.write_text("\n".join("\t".join(r) for r in tsv) + "\n", encoding="utf-8")
+    # 機械可読（diar-aggregate の入力）。NaN は JSON に出せないので null へ落とす。
+    def _safe(o):
+        if isinstance(o, float):
+            return o if o == o else None
+        if isinstance(o, dict):
+            return {k: _safe(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [_safe(v) for v in o]
+        return o
+    jl = out_dir / "results.jsonl"
+    jl.write_text("".join(json.dumps(_safe(r), ensure_ascii=False) + "\n" for r in rows),
+                  encoding="utf-8")
     # 画面サマリ
     print(file=sys.stderr)
-    info(f"結果: {path}")
+    info(f"結果: {path}  /  {jl}")
     widths = [max(len(r[i]) for r in tsv) for i in range(len(tsv[0]))]
     for i, r in enumerate(tsv):
         line = "  ".join(x.ljust(widths[j]) for j, x in enumerate(r))

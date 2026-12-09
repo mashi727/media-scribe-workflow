@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -186,7 +187,12 @@ def domain_metrics(
         "cond_hyp_speaker": cond_hyp,
         "resolution": resolution,
         "collar": collar,
+        # 生カウント（複数ファイルを総時間で micro-average するために残す。docs §5）
+        "conductor_tp": tp,
+        "conductor_fp": fp,
+        "conductor_fn": fn,
         "noncond_ref_frames": other_ref,
+        "noncond_hit_frames": other_hit,
     }
 
 
@@ -210,16 +216,25 @@ def der_jer(ref: list[Segment], hyp: list[Segment], collar: float = 0.25,
     r, h = to_ann(ref), to_ann(hyp)
     der = DiarizationErrorRate(collar=collar, skip_overlap=skip_overlap)
     comp = der.compute_components(r, h)
-    total = comp.get("total", 0.0) or 1.0
+    total_sec = float(comp.get("total", 0.0))
+    total = total_sec or 1.0  # 率算出時のゼロ割回避（micro 集計には total_sec を使う）
+    miss_sec = float(comp.get("missed detection", 0.0))
+    fa_sec = float(comp.get("false alarm", 0.0))
+    conf_sec = float(comp.get("confusion", 0.0))
     jer = JaccardErrorRate(collar=collar, skip_overlap=skip_overlap)
     jer_val = float(jer(r, h))  # type: ignore[arg-type]
     return {
         "available": True,
         "der": float(der.compute_metric(comp)),
-        "miss": comp.get("missed detection", 0.0) / total,
-        "false_alarm": comp.get("false alarm", 0.0) / total,
-        "confusion": comp.get("confusion", 0.0) / total,
+        "miss": miss_sec / total,
+        "false_alarm": fa_sec / total,
+        "confusion": conf_sec / total,
         "jer": jer_val,
+        # 生秒（複数ファイルを総時間で micro-average するために残す。docs §5）
+        "total_sec": total_sec,
+        "miss_sec": miss_sec,
+        "false_alarm_sec": fa_sec,
+        "confusion_sec": conf_sec,
         "collar": collar,
         "skip_overlap": skip_overlap,
     }
@@ -239,6 +254,123 @@ def cpwer(ref_seglst: list[dict], hyp_seglst: list[dict]) -> dict:
         return {"available": True, "cpwer": float(getattr(res, "error_rate", float("nan")))}
     except Exception as e:  # noqa: BLE001  API 変動に備え理由を残す
         return {"available": False, "reason": f"meeteval 実行時エラー: {e}"}
+
+
+# ---------------------------------------------------------------------------
+# IAA（ノイズ床）: 2 つの人手アノテーション間の DER（docs §3.3 / §5）
+#   話者 id が annotator 間で違っても pyannote の最適割当が吸収する。
+#   これ未満の system 差は「勝った」と言わない。
+# ---------------------------------------------------------------------------
+def iaa_der(ann1: list[Segment], ann2: list[Segment], collar: float = 0.25,
+            skip_overlap: bool = False) -> dict:
+    return der_jer(ann1, ann2, collar, skip_overlap)
+
+
+# ---------------------------------------------------------------------------
+# 統計（docs §5）: micro-average ＋ ファイル単位 bootstrap CI ＋ 対応ありペア差。
+#   numpy 非依存（core = PyYAML のみ）。乱数は seed 固定で再現性を担保する。
+# ---------------------------------------------------------------------------
+def _clean(xs: list) -> list[float]:
+    """None と NaN を除いた float リスト。"""
+    return [float(x) for x in xs if x is not None and x == x]
+
+
+def _mean(xs: list) -> float:
+    v = _clean(xs)
+    return sum(v) / len(v) if v else float("nan")
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    """線形補間パーセンタイル。q は 0..100。sorted_vals は昇順。"""
+    if not sorted_vals:
+        return float("nan")
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = (len(sorted_vals) - 1) * (q / 100.0)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] * (hi - pos) + sorted_vals[hi] * (pos - lo)
+
+
+def bootstrap_ci(values: list, n_boot: int = 10000, alpha: float = 0.05,
+                 seed: int = 12345) -> dict:
+    """ファイル別値のブートストラップ平均 CI（再標本は値の添字を復元抽出）。"""
+    vals = _clean(values)
+    if len(vals) < 2:
+        m = _mean(vals)
+        return {"mean": m, "ci_lo": m, "ci_hi": m, "n": len(vals), "n_boot": 0}
+    rng = random.Random(seed)
+    n = len(vals)
+    means = sorted(sum(vals[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot))
+    return {
+        "mean": sum(vals) / n,
+        "ci_lo": _percentile(means, 100 * alpha / 2),
+        "ci_hi": _percentile(means, 100 * (1 - alpha / 2)),
+        "n": n, "n_boot": n_boot,
+    }
+
+
+def sign_test(a: list, b: list) -> float:
+    """対応あり二標本の両側符号検定 p 値（同値ペアは除外）。"""
+    diffs = [float(x) - float(y) for x, y in zip(a, b)
+             if x is not None and y is not None and x == x and y == y]
+    pos = sum(1 for d in diffs if d > 0)
+    neg = sum(1 for d in diffs if d < 0)
+    n = pos + neg
+    if n == 0:
+        return float("nan")
+    k = min(pos, neg)
+    tail = sum(math.comb(n, i) for i in range(0, k + 1)) * (0.5 ** n)
+    return min(1.0, 2 * tail)
+
+
+def paired_bootstrap(a: list, b: list, n_boot: int = 10000, alpha: float = 0.05,
+                     seed: int = 12345) -> dict:
+    """対応あり（同一ファイル）ペア差 a-b の bootstrap CI ＋ 符号検定。
+
+    同一のファイル添字を復元抽出して両系の平均差を取り直す（ファイルが resample 単位）。
+    """
+    pairs = [(float(x), float(y)) for x, y in zip(a, b)
+             if x is not None and y is not None and x == x and y == y]
+    if len(pairs) < 2:
+        d = _mean([p[0] for p in pairs]) - _mean([p[1] for p in pairs]) if pairs else float("nan")
+        return {"diff_mean": d, "ci_lo": d, "ci_hi": d, "n": len(pairs),
+                "n_boot": 0, "p_sign": float("nan")}
+    rng = random.Random(seed)
+    n = len(pairs)
+    diffs = []
+    for _ in range(n_boot):
+        idx = [rng.randrange(n) for _ in range(n)]
+        diffs.append(sum(pairs[i][0] - pairs[i][1] for i in idx) / n)
+    diffs.sort()
+    return {
+        "diff_mean": sum(p[0] - p[1] for p in pairs) / n,
+        "ci_lo": _percentile(diffs, 100 * alpha / 2),
+        "ci_hi": _percentile(diffs, 100 * (1 - alpha / 2)),
+        "n": n, "n_boot": n_boot,
+        "p_sign": sign_test([p[0] for p in pairs], [p[1] for p in pairs]),
+    }
+
+
+def micro_der(components: list[dict]) -> dict:
+    """ファイル別 DER 内訳秒を総時間で micro-average（DER 慣例。docs §5）。
+
+    components: der_jer の返り（total_sec / miss_sec / false_alarm_sec / confusion_sec）のリスト。
+    """
+    comps = [c for c in components if c and c.get("available") and c.get("total_sec")]
+    tot = sum(c["total_sec"] for c in comps)
+    if tot <= 0:
+        return {"available": False, "reason": "total_sec の合計が 0（DER/JER 未算出か空）"}
+    miss = sum(c.get("miss_sec", 0.0) for c in comps)
+    fa = sum(c.get("false_alarm_sec", 0.0) for c in comps)
+    conf = sum(c.get("confusion_sec", 0.0) for c in comps)
+    return {
+        "available": True, "n_files": len(comps), "total_sec": tot,
+        "der": (miss + fa + conf) / tot,
+        "miss": miss / tot, "false_alarm": fa / tot, "confusion": conf / tot,
+    }
 
 
 # ---------------------------------------------------------------------------
