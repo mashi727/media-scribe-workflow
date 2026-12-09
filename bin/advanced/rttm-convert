@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""rttm-convert — 話者区間フォーマットの相互変換（バイクオフのアノテーション取り込み路）。
+
+設計: docs/diarization-bakeoff.md（FROZEN）§3 / §6。
+
+サブコマンド:
+    labels2rttm  Audacity ラベルトラック(.txt: start\\tend\\tspeaker) → RTTM
+    rttm2labels  RTTM → Audacity ラベルトラック（人手校正へ戻す）
+    words2seglst words.json ＋ 参照 RTTM → SegLST（cpWER 用。各語を中点の話者へ帰属）
+
+例:
+    rttm-convert labels2rttm ann.txt -o ref/clip01.rttm --file-id clip01
+    rttm-convert rttm2labels ref/clip01.rttm -o ann.txt
+    rttm-convert words2seglst clip01.words.json --rttm ref/clip01.rttm \\
+        --session clip01 -o ref/clip01.seglst.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPO / "eval" / "diar"))
+import diarlib as D  # noqa: E402
+
+
+def err(s: str) -> None:
+    print("✘ " + s, file=sys.stderr)
+
+
+def info(s: str) -> None:
+    print("• " + s, file=sys.stderr)
+
+
+def _extract_words(obj) -> list[dict]:
+    """多様な words.json から [{text,start,end}, ...] を取り出す（スキーマに寛容に）。"""
+    if isinstance(obj, dict):
+        if "words" in obj:
+            obj = obj["words"]
+        elif "segments" in obj:
+            words = []
+            for seg in obj["segments"]:
+                words.extend(seg.get("words", []))
+            obj = words
+    out = []
+    for w in obj:
+        if not isinstance(w, dict):
+            continue
+        text = w.get("word") or w.get("text") or w.get("w") or ""
+        start = w.get("start", w.get("start_time"))
+        end = w.get("end", w.get("end_time"))
+        if start is None or end is None:
+            continue
+        out.append({"text": str(text).strip(), "start": float(start), "end": float(end)})
+    return out
+
+
+def _speaker_at(segs: list[D.Segment], t: float) -> str:
+    """時刻 t で active な話者（重なりは最初の一致）。無ければ最近接区間。"""
+    best = None
+    best_gap = float("inf")
+    for s in segs:
+        if s.start <= t < s.end:
+            return s.speaker
+        gap = min(abs(t - s.start), abs(t - s.end))
+        if gap < best_gap:
+            best_gap, best = gap, s.speaker
+    return best or "spk1"
+
+
+def cmd_labels2rttm(a) -> int:
+    segs = D.read_audacity_labels(a.input)
+    file_id = a.file_id or Path(a.input).stem
+    out = a.output or str(Path(a.input).with_suffix(".rttm"))
+    D.write_rttm(out, segs, file_id)
+    info(f"labels2rttm: {len(segs)} 区間 → {out}（file-id={file_id}）")
+    return 0
+
+
+def cmd_rttm2labels(a) -> int:
+    segs = D.read_rttm(a.input)
+    out = a.output or str(Path(a.input).with_suffix(".txt"))
+    D.write_audacity_labels(out, segs)
+    info(f"rttm2labels: {len(segs)} 区間 → {out}")
+    return 0
+
+
+def cmd_words2seglst(a) -> int:
+    words = _extract_words(json.loads(Path(a.input).read_text(encoding="utf-8")))
+    if not words:
+        err("words.json から語を取り出せませんでした（スキーマ不一致）")
+        return 1
+    segs = D.read_rttm(a.rttm)
+    session = a.session or Path(a.input).stem
+    rows = [
+        {"session_id": session, "start_time": w["start"], "end_time": w["end"],
+         "speaker": _speaker_at(segs, (w["start"] + w["end"]) / 2.0), "words": w["text"]}
+        for w in words
+    ]
+    out = a.output or str(Path(a.input).with_suffix(".seglst.json"))
+    D.write_seglst(out, rows)
+    info(f"words2seglst: {len(rows)} 語 → {out}（session={session}）")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="話者区間フォーマットの相互変換")
+    sub = ap.add_subparsers(dest="mode", required=True)
+
+    p = sub.add_parser("labels2rttm", help="Audacity ラベル → RTTM")
+    p.add_argument("input")
+    p.add_argument("-o", "--output")
+    p.add_argument("--file-id", dest="file_id", help="RTTM の file-id（既定: 入力の stem）")
+    p.set_defaults(func=cmd_labels2rttm)
+
+    p = sub.add_parser("rttm2labels", help="RTTM → Audacity ラベル")
+    p.add_argument("input")
+    p.add_argument("-o", "--output")
+    p.set_defaults(func=cmd_rttm2labels)
+
+    p = sub.add_parser("words2seglst", help="words.json ＋ RTTM → SegLST")
+    p.add_argument("input", help="words.json")
+    p.add_argument("--rttm", required=True, help="話者帰属に使う RTTM")
+    p.add_argument("--session", help="SegLST の session_id（既定: 入力の stem）")
+    p.add_argument("-o", "--output")
+    p.set_defaults(func=cmd_words2seglst)
+
+    a = ap.parse_args()
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -71,6 +71,55 @@ def log(msg: str) -> None:
     print(msg, file=sys.stderr)
 
 
+def _cuda_lib_dirs() -> list[str]:
+    """venv に pip で入った CUDA ランタイム（nvidia-cudnn-cu12 / nvidia-cublas-cu12 等）の
+    lib ディレクトリを集める。faster-whisper(ctranslate2) は cuDNN を実行時に dlopen するが、
+    これらは既定の ld 検索パスに無い。"""
+    import site
+    import sysconfig
+    roots: list[str] = []
+    try:
+        roots += list(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        p = sysconfig.get_paths().get("purelib")
+        if p:
+            roots.append(p)
+    except Exception:
+        pass
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for r in roots:
+        if not r or r in seen:
+            continue
+        seen.add(r)
+        for sub in ("nvidia/cudnn/lib", "nvidia/cublas/lib"):
+            d = os.path.join(r, sub)
+            if os.path.isdir(d) and d not in dirs:
+                dirs.append(d)
+    return dirs
+
+
+def _ensure_cuda_libs_on_ldpath() -> None:
+    """device=cuda のとき、cuDNN 等の lib を LD_LIBRARY_PATH に通して自分を再 exec する。
+    dlopen は実行時に起きるが LD_LIBRARY_PATH はプロセス起動時に読まれるので、環境を直して
+    から再 exec しないと効かない。追加が無ければ何もしない（再 exec ループ防止）。
+    Linux 専用（macOS は GPU 非対象で DYLD_* の仕組みも別）。"""
+    if sys.platform != "linux":
+        return
+    dirs = _cuda_lib_dirs()
+    if not dirs:
+        return
+    cur = os.environ.get("LD_LIBRARY_PATH", "")
+    parts = cur.split(":") if cur else []
+    missing = [d for d in dirs if d not in parts]
+    if not missing:
+        return
+    os.environ["LD_LIBRARY_PATH"] = ":".join(missing + parts)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
 def probe_duration(path: Path) -> float | None:
     try:
         r = subprocess.run(
@@ -281,7 +330,23 @@ def main() -> int:
     words_path = Path(str(base) + ".words.json")
     meta_path = Path(str(base) + ".meta.json")
 
-    device = "cpu" if args.device == "auto" else args.device
+    if args.device == "auto":
+        # auto は実機を見て決める: GPU があれば cuda、無ければ cpu（Mac は cpu）。
+        # ctranslate2 は faster-whisper の依存で必ず入っている。dry-run は import しない約束を守る。
+        if args.dry_run:
+            device = "auto"
+        else:
+            try:
+                import ctranslate2
+                device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+            except Exception:
+                device = "cpu"
+    else:
+        device = args.device
+    if device == "cuda":
+        # cuDNN 等を LD_LIBRARY_PATH に通す（必要なら自己再 exec）。これで GPU 機の
+        # ローカル実行（transcribe-srt の wl/kotoba 等）が外部 env 設定なしで動く。
+        _ensure_cuda_libs_on_ldpath()
     compute = args.compute_type
     if compute == "auto":
         compute = "int8" if device == "cpu" else "float16"
@@ -340,7 +405,24 @@ def main() -> int:
             "  pip install -U stable-ts faster-whisper\n"
             "（CTranslate2 バックエンドなので推論は torch 不要・CPUで実用）")
 
-    log(f"  loading model（初回は HuggingFace から DL, ~1.5GB）...")
+    # モデルが既にローカル/HF キャッシュにあるかで文言を出し分ける（毎回「DL」表示をやめる）
+    _cached = False
+    try:
+        if os.path.isdir(args.model):
+            _cached = True
+        else:
+            try:
+                from faster_whisper import download_model
+            except ImportError:
+                from faster_whisper.utils import download_model
+            download_model(args.model, local_files_only=True)  # DL せずキャッシュ確認
+            _cached = True
+    except Exception:
+        _cached = False
+    if _cached:
+        log("  loading model（キャッシュ済み・DL 不要）...")
+    else:
+        log("  loading model（未キャッシュ → HuggingFace から初回 DL, ~1.5GB）...")
     model = stable_whisper.load_faster_whisper(
         args.model, device=device, compute_type=compute, cpu_threads=args.threads)
 

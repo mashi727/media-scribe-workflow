@@ -152,6 +152,7 @@ media-scribe-workflow/
 - [x] examples/terms-orchestral.txt の作成（両エンジン共通の語彙注入ファイル）
 - [x] rehearsal-sync --init（テイクフォルダ走査 → take.yaml 生成。尺から drift を自動判定）
 - [x] bin/transcribe-srt の作成（動画/音声→複数エンジン[wp=Zeus/kotoba/dg]で複数SRTをワンコマンド生成。cap-spans→normalize-numbers→compare まで）
+- [x] transcribe-srt: 日本語以外の言語指定（en 等）でも kotoba を既定から自動除外（kotoba-whisper は日本語特化 distil で言語 ja 固定・多言語不可。従来は --language mixed のときのみ除外していたのを ja_like 判定へ一般化。明示 --engines 指定時は警告して続行）
 - [x] server/ の雛形（Web 陶器: differance-lab.tokyo ＋ Cloudflare Access/Tunnel → WSL。音声→文字起こし→章ごとの発言録（AI なし・外部送信なし）→LuaLaTeX PDF。手順は server/README.md）
 
 ## 未実装タスク
@@ -205,6 +206,7 @@ bin/vce-split 20260906_180109.txt
 bin/vce-split 20260906_180109.txt --dry-run        # 計画だけ表示
 bin/vce-split 20260906_180109.txt --audio-only     # MP3で出力
 bin/vce-split 20260906_180109.txt --overlay-title  # タイトル焼き込み
+bin/vce-split 20260906_180109.txt --drop-excluded  # '--' 区間（MC・CM）を切り落とす（既定は直前の章に含める）
 bin/vce-split project.vce.json                     # 旧プロジェクト形式（後方互換）
 
 # mono L/R（チャンネル別 loudnorm 済み）を 1 本のステレオに結合
