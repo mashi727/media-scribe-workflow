@@ -20,6 +20,8 @@ transcribe-srt — 動画/音声 1 本から、現在使えるベストエフォ
     wz      wl と同じ audio-transcribe を **Zeus の GPU** で実行（--device cuda）。full whisper の
             3層＋語彙注入を **GPU 速度** で得る（wl のローカルCPUの遅さを回避、wp の SRTのみ制約も回避）。
             本体を無改変で scp し、16k mono に変換して転送。--zeus-host で接続先を指定。
+            wl/wz は既定で VAD をかける。原音が −45 LUFS 前後の静かな録音では VAD が発話を
+            無音と判定して落とすので、--no-vad で外す（無音区間の短い幻覚は他系統と突き合わせて除く）。
     kotoba  kotoba-whisper v2.0 faster を **ローカル** で実行（同 audio-transcribe）。日本語特化の
             distil で速いが **語彙注入は効かず英日混在にも不向き**（言語 ja 固定）。3層。
     dg      Deepgram Nova-3（bin/advanced/audio-transcribe-dg）。DEEPGRAM_API_KEY か
@@ -197,13 +199,15 @@ def run_wp(media: Path, outdir: Path, stem: str, preset: str, lang: str, force: 
 
 
 def run_local(eng: str, model: str, media: Path, outdir: Path, stem: str,
-              terms: list[str], lang: str, word_ts: bool, force: bool, dry: bool) -> Path | None:
+              terms: list[str], lang: str, word_ts: bool, force: bool, dry: bool,
+              vad: bool = True) -> Path | None:
     """ローカルの faster-whisper（audio-transcribe）で実行（3層出力）。
     eng は出力サフィックス（wl / kotoba）。長尺のループ暴走を避けるため --vad --no-condition。
+    vad=False なら --vad を付けない（静かな録音で発話が落ちるのを避ける）。
     lang は audio-transcribe にそのまま渡す（auto/multi/mixed は向こうで言語自動判定になる）。"""
     base = outdir / f"{stem}_{eng}"
     cmd = [str(AUDIO_TRANSCRIBE), str(media),
-           "--model", model, "--vad", "--no-condition",
+           "--model", model, *(["--vad"] if vad else []), "--no-condition",
            "--language", (lang or "ja"), "-o", str(base)]
     if not word_ts:
         cmd += ["--no-word-timestamps"]
@@ -229,14 +233,14 @@ def run_kotoba(media: Path, outdir: Path, stem: str, terms: list[str], force: bo
 
 
 def run_wl(media: Path, outdir: Path, stem: str, terms: list[str], lang: str,
-           model: str, force: bool, dry: bool) -> Path | None:
+           model: str, force: bool, dry: bool, vad: bool = True) -> Path | None:
     """full whisper（既定 large-v3）をローカルで。多言語＋語彙注入(terms)対応、word 単位も出す。
     wp（Zeus）が使えない/外に出せない素材の高品質ローカル系。"""
-    return run_local("wl", model, media, outdir, stem, terms, lang, True, force, dry)
+    return run_local("wl", model, media, outdir, stem, terms, lang, True, force, dry, vad)
 
 
 def run_wz(media: Path, outdir: Path, stem: str, terms: list[str], lang: str,
-           model: str, host: str, force: bool, dry: bool) -> Path | None:
+           model: str, host: str, force: bool, dry: bool, vad: bool = True) -> Path | None:
     """audio-transcribe を **Zeus の GPU** で実行（full whisper・3層・語彙注入）。
     wp（SRTのみ）と wl（ローカルCPUで遅い）の間を埋める: GPU 速度で words.json/meta.json まで出す。
     ASR ロジックは audio-transcribe に一本化し、本体を無改変で scp して走らせる（転送は 16k mono）。"""
@@ -271,7 +275,7 @@ def run_wz(media: Path, outdir: Path, stem: str, terms: list[str], lang: str,
         f"cd {ZEUS_WORK} && "
         f"python audio-transcribe {shlex.quote(stem + '_wz.m4a')} "
         f"--model {shlex.quote(model)} --device cuda --compute-type float16 "
-        f"--vad --no-condition --language {shlex.quote(lang or 'ja')} "
+        f"{'--vad ' if vad else ''}--no-condition --language {shlex.quote(lang or 'ja')} "
         f"-o {shlex.quote(stem + '_wz')}{term_flags} --force"
     )
     if run(["ssh", host, remote], dry) != 0 and not dry:
@@ -368,6 +372,8 @@ def main() -> int:
                          "en 等の言語コード指定も可。wl/wz/dg/wp に反映（kotoba は日本語専用で言語非対応・ja 固定）")
     ap.add_argument("--local-model", default=WL_MODEL,
                     help=f"wl/wz（full whisper）のモデル（既定 {WL_MODEL}。多言語＋terms 対応）")
+    ap.add_argument("--no-vad", action="store_true",
+                    help="wl/wz で VAD をかけない（静かな録音で発話が無音扱いで落ちるとき。kotoba・wp は対象外）")
     ap.add_argument("--zeus-host", default=ZEUS_HOST_DEFAULT,
                     help=f"wz（Zeus GPU で audio-transcribe 実行）の SSH ホスト（既定 {ZEUS_HOST_DEFAULT}。外出先は zeus-soto 等）")
     ap.add_argument("--dg-key-file", metavar="FILE", help="Deepgram API キーのファイル")
@@ -420,6 +426,11 @@ def main() -> int:
     info(f"出力先: {outdir}")
     info(f"言語: {lang}{'（英日混在＝コードスイッチング）' if mixed else ''}")
     info(f"エンジン: {', '.join(engines)}  後処理: {'なし' if args.no_postprocess else 'cap-spans→num'}")
+    if args.no_vad:
+        if any(e in ("wl", "wz") for e in engines):
+            info("VAD: wl/wz では無効（--no-vad）")
+        else:
+            warn("--no-vad は wl/wz にだけ効く（今回のエンジンには影響なし）")
     if not dry:
         outdir.mkdir(parents=True, exist_ok=True)
 
@@ -431,9 +442,11 @@ def main() -> int:
         if eng == "wp":
             r = run_wp(media, outdir, stem, args.whisper_preset, lang, args.force, dry)
         elif eng == "wl":
-            r = run_wl(media, outdir, stem, args.terms, lang, args.local_model, args.force, dry)
+            r = run_wl(media, outdir, stem, args.terms, lang, args.local_model, args.force, dry,
+                       vad=not args.no_vad)
         elif eng == "wz":
-            r = run_wz(media, outdir, stem, args.terms, lang, args.local_model, args.zeus_host, args.force, dry)
+            r = run_wz(media, outdir, stem, args.terms, lang, args.local_model, args.zeus_host, args.force, dry,
+                       vad=not args.no_vad)
         elif eng == "kotoba":
             r = run_kotoba(media, outdir, stem, args.terms, args.force, dry)
         elif eng == "dg":
