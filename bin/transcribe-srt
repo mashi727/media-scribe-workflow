@@ -22,6 +22,8 @@ transcribe-srt — 動画/音声 1 本から、現在使えるベストエフォ
             本体を無改変で scp し、16k mono に変換して転送。--zeus-host で接続先を指定。
             wl/wz は既定で VAD をかける。原音が −45 LUFS 前後の静かな録音では VAD が発話を
             無音と判定して落とすので、--no-vad で外す（無音区間の短い幻覚は他系統と突き合わせて除く）。
+            Whisper に keyterm(--terms) を与えると、無音・不明瞭な区間で keyterm の羅列を幻覚する。
+            --no-whisper-terms で wl/wz/kotoba には渡さず、dg にだけ渡せる。
     kotoba  kotoba-whisper v2.0 faster を **ローカル** で実行（同 audio-transcribe）。日本語特化の
             distil で速いが **語彙注入は効かず英日混在にも不向き**（言語 ja 固定）。3層。
     dg      Deepgram Nova-3（bin/advanced/audio-transcribe-dg）。DEEPGRAM_API_KEY か
@@ -363,7 +365,8 @@ def main() -> int:
                          f"未指定なら言語で自動選択: ja は {DEFAULT_ENGINES}、"
                          f"ja 以外（mixed/en 等）は {MIXED_DEFAULT_ENGINES}（kotoba は日本語専用のため除外）")
     ap.add_argument("--terms", metavar="FILE", action="append", default=[],
-                    help="語彙注入ファイル（kotoba/dg に渡す。wp=whisper-remote は非対応）")
+                    help="語彙注入ファイル（wl/wz/kotoba/dg に渡す。wp=whisper-remote は非対応。"
+                         "Whisper 系に渡さないなら --no-whisper-terms）")
     ap.add_argument("--whisper-preset", default="orchestra",
                     choices=["orchestra", "meeting", "none"],
                     help="wp（whisper-remote）のプリセット（既定: orchestra。会議・講演は meeting）")
@@ -374,6 +377,8 @@ def main() -> int:
                     help=f"wl/wz（full whisper）のモデル（既定 {WL_MODEL}。多言語＋terms 対応）")
     ap.add_argument("--no-vad", action="store_true",
                     help="wl/wz で VAD をかけない（静かな録音で発話が無音扱いで落ちるとき。kotoba・wp は対象外）")
+    ap.add_argument("--no-whisper-terms", action="store_true",
+                    help="--terms を Whisper 系（wl/wz/kotoba）に渡さず dg にだけ渡す（Whisper の keyterm 羅列の幻覚を避ける）")
     ap.add_argument("--zeus-host", default=ZEUS_HOST_DEFAULT,
                     help=f"wz（Zeus GPU で audio-transcribe 実行）の SSH ホスト（既定 {ZEUS_HOST_DEFAULT}。外出先は zeus-soto 等）")
     ap.add_argument("--dg-key-file", metavar="FILE", help="Deepgram API キーのファイル")
@@ -431,6 +436,15 @@ def main() -> int:
             info("VAD: wl/wz では無効（--no-vad）")
         else:
             warn("--no-vad は wl/wz にだけ効く（今回のエンジンには影響なし）")
+    # Whisper 系に渡す語彙（--no-whisper-terms なら空）。dg と srt-compare には常に args.terms を使う。
+    wterms = [] if args.no_whisper_terms else args.terms
+    if args.no_whisper_terms:
+        if not args.terms:
+            warn("--no-whisper-terms を指定したが --terms が無い（影響なし）")
+        elif any(e in ("wl", "wz", "kotoba") for e in engines):
+            info("keyterm: Whisper 系（wl/wz/kotoba）には渡さない（--no-whisper-terms）")
+        else:
+            warn("--no-whisper-terms は wl/wz/kotoba にだけ効く（今回のエンジンには影響なし）")
     if not dry:
         outdir.mkdir(parents=True, exist_ok=True)
 
@@ -442,13 +456,13 @@ def main() -> int:
         if eng == "wp":
             r = run_wp(media, outdir, stem, args.whisper_preset, lang, args.force, dry)
         elif eng == "wl":
-            r = run_wl(media, outdir, stem, args.terms, lang, args.local_model, args.force, dry,
+            r = run_wl(media, outdir, stem, wterms, lang, args.local_model, args.force, dry,
                        vad=not args.no_vad)
         elif eng == "wz":
-            r = run_wz(media, outdir, stem, args.terms, lang, args.local_model, args.zeus_host, args.force, dry,
+            r = run_wz(media, outdir, stem, wterms, lang, args.local_model, args.zeus_host, args.force, dry,
                        vad=not args.no_vad)
         elif eng == "kotoba":
-            r = run_kotoba(media, outdir, stem, args.terms, args.force, dry)
+            r = run_kotoba(media, outdir, stem, wterms, args.force, dry)
         elif eng == "dg":
             r = run_dg(media, outdir, stem, args.terms, lang, args.dg_key_file, args.force, dry)
         else:
