@@ -850,12 +850,19 @@ class ProjectEncoder:
         if needs_deinterlace:
             video_filters.append("yadif=mode=1")
 
+        # 1b. アナモルフィック（SAR≠1）は表示サイズの正方形画素へ引き伸ばす
+        #     例: 放送の 1440x1080 SAR 4:3 → 1920x1080。表示サイズが出力と同じだと
+        #     下の scale は通らず、後段の setsar=1 だけが掛かって 4:3 に縮んでいた。
+        #     scale の force_original_aspect_ratio は SAR を見ないので、そちらに
+        #     任せると 1440 幅のまま左右に黒帯が付く（どちらも実測）。
+        #     幾何補正より前に置く。SAR≠1 のまま回すと斜めに歪む。
+        if source_params and source_params.sar_num != source_params.sar_den:
+            video_filters.append(
+                f"scale={source_params.display_width}:{source_params.display_height},setsar=1")
+
         # 2. 幾何補正（傾き・台形）
         #    scale/pad より前に置く。後に置くと、パディングした黒ごと回ることになる。
-        #    SAR≠1 のまま回すと斜めに歪むので、ここで先に正方形画素にしておく。
         if source.transform and source_params:
-            if source_params.sar_num != source_params.sar_den:
-                video_filters.append("setsar=1")
             video_filters.append(source.transform.filter_str(
                 source_params.display_width, source_params.display_height))
 
