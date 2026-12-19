@@ -423,8 +423,10 @@ class ProjectSplitter:
                 self.log("      WARNING: 表示寸法を取れないので補正を省きます")
             else:
                 display_w, display_h, sar_num, sar_den = size
+                # 表示寸法の正方形画素へ引き伸ばしてから補正する。setsar=1 だけだと
+                # 画素数はそのままなので、1440x1080 SAR 4:3 が 4:3 に縮む（vce-encode と同じ）
                 if sar_num != sar_den:
-                    filters.append("setsar=1")
+                    filters.append(f"scale={display_w}:{display_h},setsar=1")
                 filters.append(source.transform.filter_str(display_w, display_h))
 
         if overlay_title:

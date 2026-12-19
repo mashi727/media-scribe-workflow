@@ -241,6 +241,46 @@ class TestBurnedIn:
         assert sorted(out_dir.glob("*.mp3"))
 
 
+class TestAnamorphicWithTransform:
+    """SAR≠1 の素材に補正を掛けても縦横比が崩れないこと
+
+    以前は補正の前に setsar=1 だけを置いていたため、画素数 1440x1080 のまま
+    正方形画素扱いになり、SAR 4:3（表示 16:9）の素材が 4:3 に縮んだ。
+    """
+
+    AW, AH, DISPLAY_W = 720, 540, 960   # 1440x1080 SAR 4:3 を縮めた形
+
+    def test_display_aspect_is_kept(self, tmp_path, ffmpeg):
+        media = tmp_path / "src.mp4"
+        subprocess.run(
+            [ffmpeg, "-y", "-v", "error",
+             "-f", "lavfi", "-i", f"color=c=white:s={self.AW}x{self.AH}:r=15:d=2,setsar=4/3",
+             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+             "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+             str(media)], check=True)
+        ns = _ns(VCE_SPLIT)
+        assert ns["detect_display_size"](media) == (self.DISPLAY_W, self.AH, 4, 3)
+
+        project = tmp_path / "p.vce.json"
+        project.write_text(json.dumps({
+            "version": "1.0",
+            "sources": [{"path": "src.mp4", "transform": {"rotate_deg": 1.0}}],
+            "chapters": [{"local_time_ms": 0, "source_index": 0, "title": "A"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        video = _split(project)
+
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height,sample_aspect_ratio",
+             "-of", "json", str(video)], check=True, capture_output=True, text=True)
+        s = json.loads(probe.stdout)["streams"][0]
+        sar = s.get("sample_aspect_ratio", "1:1")
+        num, den = (int(x) for x in sar.split(":")) if sar not in ("N/A", "0:1") else (1, 1)
+        assert (s["width"] * num / den) / s["height"] == pytest.approx(
+            self.DISPLAY_W / self.AH, rel=0.01), \
+            f"表示比が崩れている（{s['width']}x{s['height']} SAR {sar}）"
+
+
 class TestParityWithVceEncode:
     """同じプロジェクトから作った 2 つの成果物で、幾何が食い違わないこと"""
 
