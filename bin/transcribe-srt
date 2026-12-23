@@ -91,7 +91,7 @@ DEFAULT_ENGINES = "wp,kotoba,dg"
 MIXED_DEFAULT_ENGINES = "wp,dg"
 KNOWN_ENGINES = ("wp", "wl", "wz", "kotoba", "dg")
 # 英日混在＝コードスイッチング指定。whisper系は言語自動判定、dg は Deepgram の language=multi へ。
-MIXED_LANGS = {"mixed", "multi", "auto"}
+MIXED_LANGS = {"mixed", "mix", "multi", "auto"}
 
 # wz（audio-transcribe を Zeus の GPU で実行）用。whisper-remote と同じ流儀の配線。
 ZEUS_HOST_DEFAULT = "zeus"
@@ -397,6 +397,9 @@ def main() -> int:
     outdir = Path(args.outdir) if args.outdir else media.resolve().parent / f"{stem}_srt"
 
     lang = args.language.strip()
+    # mix は mixed の別名。Zeus 側の audio-transcribe が古くても通るよう、ここで mixed に揃える。
+    if lang.lower() == "mix":
+        lang = "mixed"
     mixed = lang.lower() in MIXED_LANGS
     # kotoba(日本語特化 distil)は日本語専用で言語指定を受け付けない（run_kotoba が ja 固定）。
     # 英日混在(mixed)でも en 等の外国語コードでも書き起こせないので、まとめて「日本語以外」として扱う。

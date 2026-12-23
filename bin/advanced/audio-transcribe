@@ -441,7 +441,7 @@ def main() -> int:
 
     # language が auto/multi/mixed/空 のときは None にして faster-whisper の言語自動判定に委ねる
     # （英日混在などコードスイッチング素材向け）。既定 "ja" はそのまま（挙動不変）。
-    _lang = None if str(args.language).strip().lower() in ("", "auto", "multi", "mixed") else args.language
+    _lang = None if str(args.language).strip().lower() in ("", "auto", "multi", "mixed", "mix") else args.language
     tr_kwargs = dict(
         language=_lang,
         beam_size=args.beam,
